@@ -259,6 +259,20 @@ static void ep_parse_args(int argc, char* argv[], const char* uid_suffix) {
     }
 }
 
+// HT group config of the shared test parameters.
+static ncclEpGroupConfig_t ep_test_group_config() {
+    ncclEpGroupConfig_t gcfg = NCCL_EP_GROUP_CONFIG_INIT;
+    gcfg.algorithm = NCCL_EP_ALGO_HIGH_THROUGHPUT;
+    gcfg.num_experts = kNumExperts;
+    gcfg.max_dispatch_tokens_per_rank = kNumTokens;
+    gcfg.max_token_bytes = kHidden * sizeof(nv_bfloat16);
+    gcfg.rdma_buffer_size = NCCL_EP_AUTO;
+    gcfg.num_qp_per_rank = NCCL_EP_AUTO;
+    gcfg.num_channels = NCCL_EP_AUTO;
+    gcfg.max_recv_tokens_per_rank = static_cast<unsigned int>(kMaxRecvSlots);
+    return gcfg;
+}
+
 // Returns false ONLY when the test should be skipped because this environment
 // cannot run it (e.g. pre-SM_90 hardware). Callers map a false return to
 // exit(0), so every genuine failure must exit non-zero here rather than return
@@ -301,15 +315,7 @@ static bool ep_bootstrap(int argc, char* argv[], const char* uid_suffix) {
     }
     cudaStreamCreate(&g_stream);
 
-    ncclEpGroupConfig_t gcfg = NCCL_EP_GROUP_CONFIG_INIT;
-    gcfg.algorithm = NCCL_EP_ALGO_HIGH_THROUGHPUT;
-    gcfg.num_experts = kNumExperts;
-    gcfg.max_dispatch_tokens_per_rank = kNumTokens;
-    gcfg.max_token_bytes = kHidden * sizeof(nv_bfloat16);
-    gcfg.rdma_buffer_size = NCCL_EP_AUTO;
-    gcfg.num_qp_per_rank = NCCL_EP_AUTO;
-    gcfg.num_channels = NCCL_EP_AUTO;
-    gcfg.max_recv_tokens_per_rank = static_cast<unsigned int>(kMaxRecvSlots);
+    ncclEpGroupConfig_t gcfg = ep_test_group_config();
     ncclResult_t grp_ret = ncclEpCreateGroup(&g_ep_group, g_comm, &gcfg);
     if (grp_ret != ncclSuccess) {
         fprintf(stderr, "Rank %d: ncclEpCreateGroup failed (err=%d).\n", g_rank, grp_ret);

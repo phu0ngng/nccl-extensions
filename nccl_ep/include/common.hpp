@@ -429,6 +429,48 @@ template <typename WordT>
 __host__ __device__ __forceinline__ void set_bit(WordT* words, int i) {
     words[i >> 6] |= (WordT{1} << (i & 63));
 }
+// Bytes of one LSA rank mask of the rail peers (one bit per LSA rank): the smallest unsigned word that
+// holds it, else 64-bit words.
+__host__ __device__ constexpr int rail_rank_mask_bytes(int lsa_team_size) {
+    if (lsa_team_size <= 8) {
+        return 1;
+    }
+    if (lsa_team_size <= 16) {
+        return 2;
+    }
+    if (lsa_team_size <= 32) {
+        return 4;
+    }
+    return bit_words(lsa_team_size) * static_cast<int>(sizeof(uint64_t));
+}
+template <int kBytes>
+struct rail_rank_mask_word {
+    using type = uint64_t;
+};
+template <>
+struct rail_rank_mask_word<1> {
+    using type = uint8_t;
+};
+template <>
+struct rail_rank_mask_word<2> {
+    using type = uint16_t;
+};
+template <>
+struct rail_rank_mask_word<4> {
+    using type = uint32_t;
+};
+// Word type and word count of one rail rank mask of an LSA team of kLsaTeamSize ranks.
+template <int kLsaTeamSize>
+struct rail_rank_mask_t {
+    using word_t = typename rail_rank_mask_word<rail_rank_mask_bytes(kLsaTeamSize)>::type;
+    static constexpr int kWords = rail_rank_mask_bytes(kLsaTeamSize) / static_cast<int>(sizeof(word_t));
+    // test_bit indexes words by bit / 64: narrower words hold the whole mask in one word.
+    static_assert(kWords == 1 || sizeof(word_t) == sizeof(uint64_t), "multi-word rail masks need 64-bit words");
+};
+static_assert(sizeof(rail_rank_mask_t<8>::word_t) == 1 && sizeof(rail_rank_mask_t<16>::word_t) == 2 &&
+                  sizeof(rail_rank_mask_t<32>::word_t) == 4 && sizeof(rail_rank_mask_t<64>::word_t) == 8 &&
+                  rail_rank_mask_t<64>::kWords == 1 && rail_rank_mask_t<72>::kWords == 2,
+              "rail rank mask word type and count");
 // OR-reduces bits [lo, hi) of a packed bitmap; lo/hi need not be word-aligned or word-sized
 // (partial words at either end are masked off before the OR). The first word keeps bits
 // [lo%64, 64), interior words are taken whole, and the last word keeps bits [0, hi%64).

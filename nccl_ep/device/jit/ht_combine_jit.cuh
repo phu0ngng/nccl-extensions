@@ -527,7 +527,10 @@ inline ncclResult_t launch_combine_push(
     int num_blocks,
     int ep_size,
     unsigned int device_sm,
-    ::ht_ep::combine_push_param_t& param,
+    int num_lsa_teams,
+    int tokens_per_chunk,
+    int max_tokens_per_rank,
+    ::ht_ep::combine_push_teams_param_t& launch_param,
     cudaStream_t stream,
     ncclEpCombQuant_t recipe,
     ncclDataType_t token_dtype,
@@ -536,6 +539,8 @@ inline ncclResult_t launch_combine_push(
     bool force_ring,
     ::nccl_ep::CombinePushLaunch* launch_record) {
     static const int variant_identity = 0;
+    // One LSA team launches the push parameters alone; across teams the RDMA parameters too.
+    ::ht_ep::combine_push_param_t& param = launch_param.push;
     assert((row_bytes % 16) == 0);
     const int hidden_int4 = row_bytes / 16;
     const char* token_dtype_literal = ::nccl_ep::jit::token_dtype_literal(token_dtype);
@@ -555,6 +560,17 @@ inline ncclResult_t launch_combine_push(
     int smem_cap = 0, dev = 0;
     (void)cudaGetDevice(&dev);
     (void)cudaDeviceGetAttribute(&smem_cap, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+    // Across LSA teams the reducer and RDMA warps take static smem and warp slots from the push warps.
+    const int rdma_warps = ::ht_ep::combine_push_rdma_warps(num_lsa_teams);
+    const int rdma_static_smem =
+        ::ht_ep::combine_push_rdma_smem_bytes(num_lsa_teams, max_tokens_per_rank / tokens_per_chunk);
+    if (rdma_static_smem > ::ht_ep::kCombinePushRdmaMaxStaticSmem) {
+        std::fprintf(stderr, "[nccl_ep jit] combine push: %d LSA teams need %d B of static smem (max %d); "
+                             "raise NCCL_EP_TOKENS_PER_CHUNK\n",
+                     num_lsa_teams, rdma_static_smem, ::ht_ep::kCombinePushRdmaMaxStaticSmem);
+        return ncclInvalidArgument;
+    }
+    smem_cap -= rdma_static_smem;
     // Flat and MXFP8 relay the whole row. Otherwise NCCL_EP_HT_COMBINE_PUSH_CHUNK_SIZE is the chunk
     // width in hidden elements; unset: see ht_combine_push_default_whole_row. 0 forces the whole
     // row; other values round up to whole tiles, clamped.
@@ -585,20 +601,22 @@ inline ncclResult_t launch_combine_push(
     const int chunk_size = ::ht_ep::combine_push_chunk_size(row_int4, requested_int4);
     const int kernel_chunk_size = mxfp8 ? 0 : chunk_size;
     // Test only: NCCL_EP_TEST_COMBINE_PUSH_TMA_STORE keeps the TMA store where the push would store directly.
-    const bool direct_store = !param.flat &&
+    // Across LSA teams a row's arrival count follows its TMA store (combine_push_arrival_release).
+    const bool direct_store = !param.flat && num_lsa_teams == 1 &&
         ::ht_ep::combine_push_direct_store(param.lsa_team_size, hidden_int4, kernel_chunk_size, signaled) &&
         !::nccl_ep::jit::env_flag_enabled("NCCL_EP_TEST_COMBINE_PUSH_TMA_STORE");
     // Lanes per slot: a warp, or a narrower group for a chunk narrower than the row's tile.
     const int lanes = param.flat ? 32 : ::ht_ep::combine_push_group_threads(hidden_int4, kernel_chunk_size, top_k);
     const ::ht_ep::combine_push_launch_shape_t shape = ::ht_ep::combine_push_launch_shape(
         param.flat, direct_store, row_bytes, row_int4, chunk_size, smem_cap, lanes);
-    const int slots = shape.slots;
+    const int slots =
+        param.flat ? shape.slots : std::min(shape.slots, ::ht_ep::kCombinePushThreads / lanes - rdma_warps);
     if (slots == 0) {
         std::fprintf(stderr, "[nccl_ep] combine push: a %d-byte row exceeds the %d-byte shared memory budget\n",
                      row_bytes, smem_cap);
         return ncclInvalidArgument;
     }
-    const int block_dim = slots * lanes;
+    const int block_dim = slots * lanes + rdma_warps * 32;
     if (!shape.chunk_fits) {
         const int chunk_bytes = ::ht_ep::combine_push_buf_int4(row_int4, chunk_size) * 16;
         std::fprintf(stderr,
@@ -615,8 +633,16 @@ inline ncclResult_t launch_combine_push(
         signaled && (param.chunk_begin > 0 ||
                      param.chunk_end < ::ht_ep::combine_push_num_chunks(hidden_int4, kernel_chunk_size));
 
+    // One team uses a fixed combine_push_rdma_cfg, so the variant name still identifies the source.
+    const bool rdma_cfg = num_lsa_teams > 1;
+    const int cfg_team_size = rdma_cfg ? param.lsa_team_size : 1;
+    const int cfg_tokens_per_chunk = rdma_cfg ? tokens_per_chunk : 1;
+    const int cfg_max_tokens_per_rank = rdma_cfg ? max_tokens_per_rank : 1;
+    const int cfg_num_blocks = rdma_cfg ? num_blocks : 1;
+    // Across LSA teams the rows go out in a fixed order (combine_push_order_t): no dynamic claim, no load ring.
+    const bool claim_dynamic = param.claim_dynamic && !rdma_cfg;
     int ring = 0;
-    if (!param.flat && !mxfp8 && !direct_store && !signaled &&
+    if (!rdma_cfg && !param.flat && !mxfp8 && !direct_store && !signaled &&
         (force_ring || ::nccl_ep::ht_combine_push_ring_enabled(device_sm))) {
         ring = ::ht_ep::combine_push_ring_depth(row_int4, smem_cap, chunk_size, slots, top_k, param.lsa_team_size);
     }
@@ -628,11 +654,15 @@ inline ncclResult_t launch_combine_push(
         name << "combine_push_topk" << top_k << "_h" << hidden_int4
              << ::nccl_ep::jit::token_dtype_name_tag(token_dtype) << ::nccl_ep::jit::combine_recipe_name_tag(recipe)
              << (backward ? "_bwd" : "") << (drop ? "_drop" : "")
-             << "_c" << chunk_size << (param.claim_dynamic ? "_dyn" : "") << (signaled ? "_sig" : "")
+             << "_c" << chunk_size << (claim_dynamic ? "_dyn" : "") << (signaled ? "_sig" : "")
              << (chunk_range ? "_chunks" : "") << (param.flat ? "_flat" : "") << "_w" << slots
              << (direct_store ? "_direct" : "");
         if (ring > 0) {
             name << "_r" << ring;
+        }
+        if (rdma_cfg) {
+            name << "_teams" << num_lsa_teams << "_lsa" << param.lsa_team_size << "_tpc" << tokens_per_chunk << "_maxt"
+                 << max_tokens_per_rank << "_blocks" << num_blocks;
         }
         return name.str();
     }();
@@ -641,8 +671,13 @@ inline ncclResult_t launch_combine_push(
         src << "#include \"device/ht_ep.cuh\"\n"
             << "\n"
             << "extern \"C\" __launch_bounds__(" << block_dim << ", 1)\n"
-            << "__global__ void " << kCombinePushJitEntryName << "(\n"
-            << "    const __grid_constant__ ::ht_ep::combine_push_param_t p) {\n";
+            << "__global__ void " << kCombinePushJitEntryName << "(\n";
+        if (rdma_cfg) {
+            src << "    const __grid_constant__ ::ht_ep::combine_push_teams_param_t tp) {\n"
+                << "  const ::ht_ep::combine_push_param_t& p = tp.push;\n";
+        } else {
+            src << "    const __grid_constant__ ::ht_ep::combine_push_param_t p) {\n";
+        }
         if (param.flat) {
             src << "  ::ht_ep::combine_push_flat<" << hidden_int4 << ", " << slots << ", "
                 << backward_literal << ">(p);\n}\n";
@@ -664,9 +699,11 @@ inline ncclResult_t launch_combine_push(
         }
         src << "  ::ht_ep::combine_push<" << top_k << ", " << hidden_int4 << ", " << token_dtype_literal
             << ", " << recipe_literal << ", " << backward_literal << ", " << kernel_chunk_size << ", "
-            << (param.claim_dynamic ? "true" : "false") << ", " << (signaled ? "true" : "false") << ", " << ring
+            << (claim_dynamic ? "true" : "false") << ", " << (signaled ? "true" : "false") << ", " << ring
             << ", " << ::nccl_ep::jit::bool_literal(direct_store) << ", "
-            << ::nccl_ep::jit::bool_literal(chunk_range) << ">(\n"
+            << ::nccl_ep::jit::bool_literal(chunk_range) << ", ::ht_ep::combine_push_rdma_cfg<"
+            << num_lsa_teams << ", " << cfg_team_size << ", " << cfg_tokens_per_chunk << ", "
+            << cfg_max_tokens_per_rank << ", " << cfg_num_blocks << ", " << slots << ">>(\n"
             << "      p.peer_staging_ptrs,\n"
             << "      reinterpret_cast<const uint8_t*>(p.recv_x_em),\n"
             << "      p.flat2em_slot_map,\n"
@@ -682,6 +719,7 @@ inline ncclResult_t launch_combine_push(
             << "      p.tokens_per_rank,\n"
             << "      p.lsa_team_size,\n"
             << "      p.row_flag_offset,\n"
+            << "      " << (rdma_cfg ? "tp.rdma" : "::ht_ep::combine_push_rdma_param_t{}") << ",\n"
             << "      p.topk_weights_em,\n"
             << "      p.srcpos_map,\n"
             << "      p.unfused_sync,\n"
@@ -712,18 +750,22 @@ inline ncclResult_t launch_combine_push(
     variant.runtime_key = static_cast<std::uint64_t>(std::hash<std::string>{}(variant_name));
     variant.num_blocks = num_blocks;
     variant.block_dim = block_dim;
-    variant.dynamic_smem_bytes = ring > 0 ? static_cast<int>(::ht_ep::combine_push_dynamic_smem_bytes(
-                                                row_int4, slots, chunk_size, ring))
-                                          : shape.dynamic_smem_bytes;
+    variant.dynamic_smem_bytes = ring > 0 || rdma_cfg ? static_cast<int>(::ht_ep::combine_push_dynamic_smem_bytes(
+                                                            row_int4, slots, chunk_size, ring))
+                                                      : shape.dynamic_smem_bytes;
     variant.nucs = nucs;
     variant.programmatic = signaled || param.use_pdl;
     // A signaled push starts on SMs that a max-shared-memory GEMM just left, and would keep their minimum-L1 split.
     // The TMA store needs its smem buffers.
     variant.prefer_max_l1 = signaled && direct_store;
+    // Across LSA teams the blocks wait on rows pushed by other blocks: the whole grid must be resident.
+    variant.require_full_residency = num_lsa_teams > 1;
+    variant.cooperative = variant.require_full_residency;
 
     std::string error;
+    void* const kernel_param = rdma_cfg ? static_cast<void*>(&launch_param) : static_cast<void*>(&param);
     const ::nccl_ep::jit::JitKernelStatus status =
-        ::nccl_ep::jit::launch_jit_kernel(variant, &param, stream, &error);
+        ::nccl_ep::jit::launch_jit_kernel(variant, kernel_param, stream, &error);
     if (status != ::nccl_ep::jit::JitKernelStatus::kLaunched) {
         std::fprintf(stderr, "[nccl_ep jit] combine-push JIT launch failure for %s: %s%s%s\n",
                      variant_name.c_str(), ::nccl_ep::jit::jit_kernel_status_name(status),
@@ -739,7 +781,7 @@ inline ncclResult_t launch_combine_push(
 inline ncclResult_t launch_combine_reduce_stage(
     int row_bytes,
     int num_blocks,
-    ::ht_ep::combine_reduce_param_t& param,
+    ::ht_ep::combine_reduce_teams_param_t& launch_param,
     cudaStream_t stream,
     ncclEpCombQuant_t recipe,
     ncclDataType_t token_dtype,
@@ -752,6 +794,9 @@ inline ncclResult_t launch_combine_reduce_stage(
     const char* token_dtype_literal = ::nccl_ep::jit::token_dtype_literal(token_dtype);
     const char* recipe_literal = ::nccl_ep::jit::combine_recipe_literal(recipe);
     const char* backward_literal = backward ? "true" : "false";
+    // One LSA team launches the reduce parameters alone; across teams the remote-row parameters too.
+    ::ht_ep::combine_reduce_param_t& param = launch_param.reduce;
+    const bool multi_team = launch_param.num_lsa_teams > 1;
     if (recipe_literal == nullptr) {
         std::fprintf(stderr, "[nccl_ep jit] combine reduce: unsupported combine recipe %d\n", static_cast<int>(recipe));
         return ncclInvalidArgument;
@@ -769,7 +814,7 @@ inline ncclResult_t launch_combine_reduce_stage(
         name << "combine_reduce_h" << hidden_int4 << ::nccl_ep::jit::token_dtype_name_tag(token_dtype)
              << ::nccl_ep::jit::combine_recipe_name_tag(recipe)
              << (backward ? "_bwd" : "") << (param.retained_slots ? "_drop" : "")
-             << (column_range ? "_cols" : "") << (pdl ? "_pdl" : "");
+             << (column_range ? "_cols" : "") << (pdl ? "_pdl" : "") << (multi_team ? "_teams" : "");
         if (flat) {
             name << "_flat_k" << param.num_topk << "_e" << param.experts_per_rank
                  << "_n" << param.lsa_team_size;
@@ -781,14 +826,23 @@ inline ncclResult_t launch_combine_reduce_stage(
     // the reduce completes after it, and the token blocks wait on the push's done word. A split's head reduce waits on
     // the done word of the push of its columns, and its wait block on the push of the last chunk.
     assert(!pdl || !flat);
+    // Remote-row arguments of combine_reduce: the kernel parameter's across LSA teams, unused within one.
+    const char* remote_args = multi_team ? "tp.my_team, tp.num_lsa_teams, tp.tokens_per_rank, tp.g2s_tokens_per_rank, "
+                                           "reinterpret_cast<const uint8_t*>(tp.g2s_tokens)"
+                                         : "0, 1, 0, 0, nullptr";
     const std::string source = [&] {
         std::ostringstream src;
         src << "#include \"device/ht_ep.cuh\"\n"
             << "\n"
             << "extern \"C\" __launch_bounds__(" << block_dim << ", 1)\n"
-            << "__global__ void " << kCombineReduceJitEntryName << "(\n"
-            << "    const __grid_constant__ ::ht_ep::combine_reduce_param_t p) {\n"
-            << (pdl ? "  const uint32_t target = ::ht_ep::combine_reduce_count_call(p);\n"
+            << "__global__ void " << kCombineReduceJitEntryName << "(\n";
+        if (multi_team) {
+            src << "    const __grid_constant__ ::ht_ep::combine_reduce_teams_param_t tp) {\n"
+                << "  const ::ht_ep::combine_reduce_param_t& p = tp.reduce;\n";
+        } else {
+            src << "    const __grid_constant__ ::ht_ep::combine_reduce_param_t p) {\n";
+        }
+        src << (pdl ? "  const uint32_t target = ::ht_ep::combine_reduce_count_call(p);\n"
                       "  ::nccl_ep::launch_dependents();\n"
                       "  if (blockIdx.x == gridDim.x - 1) {\n"
                       "    ::nccl_ep::grid_dependency_wait();\n"
@@ -801,7 +855,8 @@ inline ncclResult_t launch_combine_reduce_stage(
             << recipe_literal << ", " << backward_literal << ", "
             << ::nccl_ep::jit::bool_literal(param.retained_slots != nullptr)
             << ", " << ::nccl_ep::jit::bool_literal(flat)
-            << ", " << (pdl ? 1 : 0) << ", " << ::nccl_ep::jit::bool_literal(column_range) << ">(\n"
+            << ", " << (pdl ? 1 : 0) << ", " << ::nccl_ep::jit::bool_literal(column_range) << ", "
+            << ::nccl_ep::jit::bool_literal(multi_team) << ">(\n"
             << "      reinterpret_cast<uint8_t*>(p.attn_output),\n"
             << "      reinterpret_cast<const uint8_t*>(p.staging),\n"
             << "      p.topk_idx,\n"
@@ -813,7 +868,8 @@ inline ncclResult_t launch_combine_reduce_stage(
             << "      p.row_bytes,\n"
             << "      p.combined_topk_weights,\n"
             << "      p.top_k, p.retained_slots, p.col_begin_int4, p.col_end_int4, "
-            << (em_drop ? "row_flag" : "0") << ");\n"
+            << (em_drop ? "row_flag" : "0") << ",\n"
+            << "      " << remote_args << ");\n"
             << "}\n";
         return src.str();
     }();
@@ -827,6 +883,7 @@ inline ncclResult_t launch_combine_reduce_stage(
     variant.runtime_key = (static_cast<std::uint64_t>(backward) << 63) |
         (static_cast<std::uint64_t>(param.retained_slots != nullptr) << 62) |
         (static_cast<std::uint64_t>(pdl) << 60) | (static_cast<std::uint64_t>(column_range) << 59) |
+        (static_cast<std::uint64_t>(multi_team) << 58) |
         (static_cast<std::uint64_t>(recipe) << 56) |
         (static_cast<std::uint64_t>(token_dtype) << 48) | static_cast<std::uint64_t>(hidden_int4);
     // Keep EM dimensions runtime-configurable; specialize only flat rank decoding.
@@ -843,8 +900,9 @@ inline ncclResult_t launch_combine_reduce_stage(
     variant.programmatic = pdl;
 
     std::string error;
+    void* const kernel_param = multi_team ? static_cast<void*>(&launch_param) : static_cast<void*>(&param);
     const ::nccl_ep::jit::JitKernelStatus status =
-        ::nccl_ep::jit::launch_jit_kernel(variant, &param, stream, &error);
+        ::nccl_ep::jit::launch_jit_kernel(variant, kernel_param, stream, &error);
     if (status != ::nccl_ep::jit::JitKernelStatus::kLaunched) {
         std::fprintf(stderr, "[nccl_ep jit] combine-reduce JIT launch failure for %s: %s%s%s\n",
                      variant_name.c_str(), ::nccl_ep::jit::jit_kernel_status_name(status),

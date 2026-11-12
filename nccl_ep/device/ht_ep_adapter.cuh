@@ -13,6 +13,7 @@
 
 #include "nccl_ep.h"
 #include "quantization_recipe.hpp"
+#include <algorithm>
 #include <cstdint>
 #include <cuda_runtime.h>
 #include <nccl.h>
@@ -289,6 +290,7 @@ ncclResult_t call_metadata_preprocessing(
     bool* rdma_to_attn_map, // Output: which tokens come from RDMA
     bool* attn_to_rdma_map, // Output: which tokens go to RDMA
     void* token_rank_mask, // Scratch rank masks, sized by get_rank_mask_elem_size().
+    void* rail_rank_mask, // Optional output: rail sources' masks, [team, token] (nccl_ep::rail_rank_mask_t)
     int32_t* num_tokens_for_experts, // Output: total tokens for local experts
     bool* local_expert_routing_map, // Output: per-expert routing for local tokens
     int32_t* per_expert_token_counts, // Optional output: per-expert counts (nullptr to skip)
@@ -463,6 +465,30 @@ void launch_lerm_flat_copy(
     int32_t* caller_counts,
     cudaStream_t stream);
 
+struct DispatchParams;
+
+// Landing chunks each pull-push RDMA send channel carries in turn: the landings arrive in that many waves, so the
+// NVLink pull overlaps all but the last one.
+constexpr int kPullRdmaChunksPerChannel = 4;
+
+// Blocks of a pull-push dispatch grid of num_blocks that run RDMA send channels (send_warps per block).
+inline int pull_rdma_send_blocks(int max_chunks_per_rank, int num_blocks, int send_warps) {
+    const int blocks = nccl_ep::ceil_div(max_chunks_per_rank, kPullRdmaChunksPerChannel * send_warps);
+    return std::min(blocks, num_blocks);
+}
+
+// Pull dispatch across LSA teams (null for one team): RDMA put parameters (as for call_dispatch) and landing.
+struct PullRemoteLanding {
+    const uint8_t* const* peer_ptrs; // [lsa_team_size] landing window bases, indexed by LSA rank
+    const DispatchParams* params;
+    int max_tokens_per_rank;
+    int tokens_per_chunk;
+    int num_lsa_teams;
+    int sf_bytes_per_token;
+    bool forward_dispatch;
+    ncclDataType_t token_dtype;
+};
+
 // Pull EM dispatch (MNNVL): each receiver reads its source rows and topk weights
 // directly from the source ranks' input buffers over NVLink and scatters them into
 // EM zones. peer_input_ptrs / peer_weight_ptrs are device arrays [lsa_team_size] of
@@ -531,7 +557,8 @@ ncclResult_t launch_dispatch_pull(
     // Fused sync: source top-k weights the kernel copies to this rank's staging (count 0: none).
     const float* stage_weights_src,
     float* stage_weights_dst,
-    int stage_weights_count);
+    int stage_weights_count,
+    const PullRemoteLanding* landing);
 
 // Minimum shared-memory bytes launch_dispatch_pull requires for a given row width
 // (int4 units) and layout: what a single pull warp needs, static and dynamic. Callers compare this
@@ -558,6 +585,28 @@ int combine_push_max_signal_chunks(int row_bytes, int chunk_bytes, int top_k);
 // Ordered-pull pool bytes per expert bucket a signaled forward dispatch that builds its maps needs, and the pool cap.
 size_t dispatch_pull_order_bucket_bytes(int lsa_team_size, int tokens_per_rank);
 size_t dispatch_pull_order_pool_cap_bytes();
+
+// Push combine across LSA teams: the rail peer of a remote source reduces the team's partials of each
+// source chunk inside the push kernel once they all arrived and RDMA-returns one row per token.
+struct CombinePushRdma {
+    void* red_tokens;              // combine_gin_RED_tokens
+    const bool* rdma_to_attn_map;
+    const void* rail_rank_mask;    // handle's [src team, token] ranks of this team hit by the rail source's token
+    uint64_t* expected_gin_flag_val;
+    ncclWindow_t window;           // window holding the RED and G2S buffers
+    void* gin_base_ptr;
+    unsigned signals_base;
+    unsigned combine_signal_offset;
+    size_t red_token_offset;
+    size_t g2s_token_offset;
+    size_t guard_offset;
+    bool guard_enabled;
+    size_t arrival_offset;         // bytes from a staging base to its arrival counters
+    int num_lsa_teams;
+    int lsa_team;
+    int tokens_per_chunk;
+    int max_tokens_per_rank;       // chunk-aligned RED/G2S stride
+};
 
 // Push EM combine (mirror of pull EM dispatch). The push kernel does the local
 // gather-reduce + remote push with the head/tail intra-LSA syncs fused in; the reduce
@@ -614,7 +663,18 @@ ncclResult_t launch_combine_push(
     // Overflow drop, a push of a row's first chunk: its call word (combine_push_param_t::push_call); null otherwise.
     uint64_t* push_call,
     // Enables PDL for an unsignaled push (combine_push_param_t::use_pdl); a signaled push enables it independently.
-    bool use_pdl);
+    bool use_pdl,
+    const CombinePushRdma* rdma);
+
+// Rows of other LSA teams returned by their rail peers (CombinePushRdma), read by launch_combine_reduce_stage
+// (null for one team). topk_idx then holds global expert ids.
+struct CombineRemoteRows {
+    const void* g2s_tokens; // combine_gin_G2S_tokens: [remote team, token, hidden]
+    int my_team;
+    int num_lsa_teams;
+    int tokens_per_rank;     // staging team stride
+    int g2s_tokens_per_rank; // g2s_tokens per-team row stride
+};
 
 ncclResult_t launch_combine_reduce_stage(
     void* attn_output,
@@ -644,7 +704,8 @@ ncclResult_t launch_combine_reduce_stage(
     // block; null otherwise. See combine_reduce_param_t::push_done.
     uint32_t* push_done,
     // Expert-major overflow drop: the push's call word (combine_reduce_param_t::push_call); null otherwise.
-    const uint64_t* push_call);
+    const uint64_t* push_call,
+    const CombineRemoteRows* remote);
 
 // Inverse of launch_dispatch_permute: gather caller EM combine input into
 // FLAT staging by summing the top_k EM rows per FLAT recv slot. Optional

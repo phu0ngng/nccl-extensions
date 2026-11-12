@@ -63,6 +63,7 @@ inline constexpr int kHtDispatchTailChunkTokens = 16;
 
 // Streaming overlap: tokens between drain+signal from reduction warp to RDMA warp.
 // 0 = disable streaming (fall back to chunk-level mbarrier only).
+// Pull-push across LSA teams needs a divisor of 32 below 32 (see combine_push_n2n_put_active_tokens_warp).
 #define NCCL_EP_HT_COMBINE_RDMA_STREAMING_BATCH 8
 
 // ============================================================================

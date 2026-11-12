@@ -470,6 +470,17 @@ run_benchmark_suite() {
         --algorithm high-throughput --layout em --tokens 4096 --hidden 7168 --top-k 8 \
         --experts 256 --validate --ht-flow pull-push --combine-signal --backward
     fi
+    # Pull-push across LSA teams: the nodes' teams with a hostfile, else two teams on one node.
+    local multi_team_env=()
+    [[ -n "${HOSTFILE}" ]] || multi_team_env=(NCCL_LSA_TEAM_SIZE="$((NP / 2))")
+    if [[ -n "${HOSTFILE}" ]] || (( NP >= 4 && NP % 2 == 0 )); then
+      run_case bench-ht-pull-push-multi-team-bf16 "${CASE_TIMEOUT}" env "${multi_team_env[@]}" \
+        "${MPI_CMD[@]}" "${EP_BENCH}" --algorithm high-throughput --layout em --tokens 4096 \
+        --hidden 7168 --top-k 8 --experts 256 --validate --ht-flow pull-push
+      run_case bench-ht-pull-push-multi-team-mxfp8 "${CASE_TIMEOUT}" env "${multi_team_env[@]}" \
+        "${MPI_CMD[@]}" "${EP_BENCH}" --algorithm high-throughput --layout em --tokens 4096 \
+        --hidden 7168 --top-k 8 --experts 256 --validate --dispatch-only --mxfp8 --ht-flow pull-push
+    fi
     run_mpi_case bench-ht-mxfp8-combine "${CASE_TIMEOUT}" "${EP_BENCH}" \
       --algorithm high-throughput --layout em --tokens 4096 --hidden 7168 --top-k 8 --experts 256 \
       --ht-flow push-pull --validate --combine-quantization mxfp8

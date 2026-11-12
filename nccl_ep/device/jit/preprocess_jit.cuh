@@ -34,7 +34,8 @@ inline std::string scan_flat_jit_source(
     bool enable_per_expert_counts,
     bool enable_em_permute,
     bool out_is_int64,
-    bool use_topk_idx) {
+    bool use_topk_idx,
+    bool store_rail_mask) {
     constexpr int rank_mask_word_bits = CHAR_BIT * static_cast<int>(sizeof(uint64_t));
     const int rank_mask_words = (lsa_team_size + rank_mask_word_bits - 1) / rank_mask_word_bits;
     // EM padded-counts / out-offsets dtype, baked as a template arg.
@@ -55,9 +56,11 @@ inline std::string scan_flat_jit_source(
         << "      " << ::nccl_ep::jit::bool_literal(enable_em_permute) << ",\n"
         << "      " << ((enable_em_permute || use_topk_idx) ? experts_per_rank : 0) << ",\n"
         << "      " << em_out_type << ",\n"
-        << "      " << ::nccl_ep::jit::bool_literal(use_topk_idx) << ">(\n"
+        << "      " << ::nccl_ep::jit::bool_literal(use_topk_idx) << ",\n"
+        << "      " << ::nccl_ep::jit::bool_literal(store_rail_mask) << ">(\n"
         << "      p.input_routing_map, p.tmp, p.sparse_to_dense_map, p.rdma_to_attn_map, p.attn_to_rdma_map,\n"
         << "      reinterpret_cast<ht_ep::rank_mask_t<" << rank_mask_words << ">*>(p.token_rank_mask),\n"
+        << "      static_cast<nccl_ep::rail_rank_mask_t<" << lsa_team_size << ">::word_t*>(p.rail_rank_mask),\n"
         << "      p.num_of_tokens_for_experts, p.local_expert_routing_map, p.per_expert_token_counts,\n"
         << "      p.lsa_team, p.local_rank, p.num_of_tokens_per_rank, p.experts_per_rank,\n"
         << "      p.recv_total_counter, p.out_is_int64, p.max_recv_tokens_per_rank,\n"
@@ -107,6 +110,7 @@ inline void launch_scan_flat(
     bool enable_em_permute,
     bool out_is_int64,
     bool use_topk_idx,
+    bool store_rail_mask,
     ::ht_ep::scan_flat_kernel_param_t& param,
     int dynamic_smem_bytes,
     cudaStream_t stream) {
@@ -121,6 +125,9 @@ inline void launch_scan_flat(
             name << "_epr" << experts_per_rank << (out_is_int64 ? "_i64" : "_i32");
         }
         if (use_topk_idx) name << "_tkidx";
+        if (store_rail_mask) {
+            name << "_rail";
+        }
         return name.str();
     }();
     const std::string source = scan_flat_jit_source(
@@ -132,7 +139,8 @@ inline void launch_scan_flat(
         enable_per_expert_counts,
         enable_em_permute,
         out_is_int64,
-        use_topk_idx);
+        use_topk_idx,
+        store_rail_mask);
 
     ::nccl_ep::jit::JitKernelVariant variant;
     variant.kernel_family = "ht_scan_flat";

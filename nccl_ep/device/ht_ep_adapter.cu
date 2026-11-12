@@ -1058,6 +1058,7 @@ ncclResult_t call_metadata_preprocessing(
     bool* rdma_to_attn_map,
     bool* attn_to_rdma_map,
     void* token_rank_mask,
+    void* rail_rank_mask,
     int32_t* num_tokens_for_experts,
     bool* local_expert_routing_map,
     int32_t* per_expert_token_counts,
@@ -1174,6 +1175,7 @@ ncclResult_t call_metadata_preprocessing(
             // Pull dispatch: inverse recv-slot map (null unless pull is enabled).
             sp.recv_slot_to_src = recv_slot_to_src;
             sp.srcpos_map = srcpos_map;
+            sp.rail_rank_mask = rail_rank_mask;
             jit::launch_scan_flat(
                 NUM_THREADS_PER_BLOCK,
                 NUM_OF_BLOCKS,
@@ -1184,6 +1186,7 @@ ncclResult_t call_metadata_preprocessing(
                 /*enable_em_permute=*/true,
                 out_is_int64,
                 use_topk_idx,
+                rail_rank_mask != nullptr,
                 sp,
                 dynamic_smem_bytes,
                 stream);
@@ -1294,6 +1297,7 @@ ncclResult_t call_metadata_preprocessing(
     sp.em_top_k = em_top_k; // top-k row stride for uint16 routing, including flat pull
     sp.recv_slot_to_src = recv_slot_to_src;
     sp.srcpos_map = srcpos_map;
+    sp.rail_rank_mask = rail_rank_mask;
 
     jit::launch_scan_flat(
         NUM_THREADS_PER_BLOCK,
@@ -1305,6 +1309,7 @@ ncclResult_t call_metadata_preprocessing(
         /*enable_em_permute=*/false,
         out_is_int64,
         use_topk_idx,
+        rail_rank_mask != nullptr,
         sp,
         dynamic_smem_bytes,
         stream);
@@ -2671,7 +2676,8 @@ ncclResult_t launch_dispatch_pull(
     bool use_pdl,
     const float* stage_weights_src,
     float* stage_weights_dst,
-    int stage_weights_count) {
+    int stage_weights_count,
+    const PullRemoteLanding* landing) {
     assert(experts_per_rank > 0 && top_k <= ::ht_ep::kPullDispatchMaxActive);
     assert(row_bytes > 0 && (row_bytes % 16) == 0);
     assert(top_k > 0);
@@ -2685,7 +2691,9 @@ ncclResult_t launch_dispatch_pull(
 
     const unsigned int grid = local_permute_grid(sm_count, shuffle_sms);
 
-    ::ht_ep::dispatch_pull_param_t p{};
+    // The landing fields are launched only across LSA teams (jit::launch_dispatch_pull).
+    ::ht_ep::dispatch_pull_teams_param_t launch_param{};
+    ::ht_ep::dispatch_pull_param_t& p = launch_param.pull;
     p.flat = flat;
     p.recv_topk_idx = recv_topk_idx;
     p.output_expert_base = output_expert_base;
@@ -2701,6 +2709,16 @@ ncclResult_t launch_dispatch_pull(
         p.peer_input_ptrs[i] = peer_input_ptrs[i];
         if (peer_weight_ptrs != nullptr) p.peer_weight_ptrs[i] = peer_weight_ptrs[i];
         if (peer_scale_ptrs != nullptr) p.peer_scale_ptrs[i] = peer_scale_ptrs[i];
+    }
+    DispatchKernelSpec rdma_kernel_spec{};
+    if (landing != nullptr) {
+        NCCLCHECK(resolveDispatchKernelSpec(
+            recipe, landing->token_dtype, landing->params->scale_dtype, &rdma_kernel_spec));
+        for (int i = 0; i < lsa_team_size; i++) {
+            launch_param.peer_landing_ptrs[i] = landing->peer_ptrs[i];
+        }
+        launch_param.rdma = build_dispatch_param_base<uint16_t>(*landing->params);
+        p.my_rank = my_rank;
     }
     p.num_recv_tokens_dev = num_recv_tokens_dev;
     p.expert_token_offsets = expert_token_offsets;
@@ -2757,7 +2775,8 @@ ncclResult_t launch_dispatch_pull(
         NCCLCHECK(jit::launch_lsa_head_sync(dcomm, head_sync_flag, stream));
     }
     const ncclResult_t status =
-        ::nccl_ep::ht::jit::launch_dispatch_pull(static_cast<int>(grid), p, recipe, stream, nucs);
+        ::nccl_ep::ht::jit::launch_dispatch_pull(
+            static_cast<int>(grid), launch_param, recipe, stream, nucs, landing, &rdma_kernel_spec);
     if (status != ncclSuccess) return status; // skip the tail sync: the kernel never launched
     if (unfused_sync) {
         NCCLCHECK(jit::launch_lsa_tail_sync(dcomm, grid_barrier_counter, head_sync_flag, stream));
@@ -2890,7 +2909,8 @@ ncclResult_t launch_combine_push(
     ::nccl_ep::CombinePushLaunch* launch_record,
     uint32_t* push_done,
     uint64_t* push_call,
-    bool use_pdl) {
+    bool use_pdl,
+    const CombinePushRdma* rdma) {
     assert(row_bytes > 0 && (row_bytes % 16) == 0);
     assert(top_k > 0);
     assert(sm_count > 0);
@@ -2918,7 +2938,9 @@ ncclResult_t launch_combine_push(
 
     const unsigned int grid = local_permute_grid(sm_count, shuffle_sms);
 
-    ::ht_ep::combine_push_param_t p{};
+    // The RDMA fields are launched only across LSA teams (jit::launch_combine_push).
+    ::ht_ep::combine_push_teams_param_t launch_param{};
+    ::ht_ep::combine_push_param_t& p = launch_param.push;
     p.flat = flat;
     EP_HOST_ASSERT(lsa_team_size > 0 && lsa_team_size <= ::ht_ep::kPullMaxLsaRanks);
     for (int i = 0; i < lsa_team_size; i++) {
@@ -2951,10 +2973,36 @@ ncclResult_t launch_combine_push(
     p.push_call = push_call;
     p.use_pdl = use_pdl;
 
+    int num_lsa_teams = 1;
+    int tokens_per_chunk = 1;
+    int max_tokens_per_rank = 1;
+    if (rdma != nullptr) {
+        // The reducer and RDMA warps run inside the fused head/tail sync; count-mode handles keep no rank mask.
+        assert(!unfused_sync && !backward && !flat && rdma->rail_rank_mask != nullptr);
+        num_lsa_teams = rdma->num_lsa_teams;
+        tokens_per_chunk = rdma->tokens_per_chunk;
+        max_tokens_per_rank = rdma->max_tokens_per_rank;
+        launch_param.rdma.arrival_offset = rdma->arrival_offset;
+        launch_param.rdma.red_tokens = static_cast<uint8_t*>(rdma->red_tokens);
+        launch_param.rdma.rdma_to_attn_map = rdma->rdma_to_attn_map;
+        launch_param.rdma.rail_rank_mask = rdma->rail_rank_mask;
+        launch_param.rdma.expected_gin_flag_val = rdma->expected_gin_flag_val;
+        launch_param.rdma.window = rdma->window;
+        launch_param.rdma.gin_base_ptr = rdma->gin_base_ptr;
+        launch_param.rdma.signals_base = rdma->signals_base;
+        launch_param.rdma.combine_signal_offset = rdma->combine_signal_offset;
+        launch_param.rdma.mr_info.combine_red_token_offset = rdma->red_token_offset;
+        launch_param.rdma.mr_info.combine_g2s_token_offset = rdma->g2s_token_offset;
+        launch_param.rdma.mr_info.guard_offset = rdma->guard_offset;
+        launch_param.rdma.lsa_team = rdma->lsa_team;
+        launch_param.rdma.guard_enabled = rdma->guard_enabled;
+    }
+
     if (unfused_sync) NCCLCHECK(jit::launch_lsa_head_sync(dcomm, head_sync_flag, stream));
     const ncclResult_t status = ::nccl_ep::ht::jit::launch_combine_push(
-        top_k, row_bytes, static_cast<int>(grid), ep_size, device_sm, p, stream, combine_recipe,
-        token_dtype, backward, nucs, force_ring, launch_record);
+        top_k, row_bytes, static_cast<int>(grid), ep_size, device_sm, num_lsa_teams, tokens_per_chunk,
+        max_tokens_per_rank, launch_param, stream, combine_recipe, token_dtype, backward, nucs, force_ring,
+        launch_record);
     if (status != ncclSuccess) return status; // skip the tail sync: the kernel never launched
     if (unfused_sync) {
         NCCLCHECK(jit::launch_lsa_tail_sync(dcomm, grid_barrier_counter, head_sync_flag, stream));
@@ -2985,7 +3033,8 @@ ncclResult_t launch_combine_reduce_stage(
     int col_begin_int4,
     int col_end_int4,
     uint32_t* push_done,
-    const uint64_t* push_call) {
+    const uint64_t* push_call,
+    const CombineRemoteRows* remote) {
     assert(row_bytes > 0 && (row_bytes % 16) == 0);
     assert(sm_count > 0);
     assert(lsa_team_size > 0);
@@ -3002,7 +3051,9 @@ ncclResult_t launch_combine_reduce_stage(
 
     const unsigned int grid = local_permute_grid(sm_count, shuffle_sms);
 
-    ::ht_ep::combine_reduce_param_t p{};
+    // The remote-row fields are launched only across LSA teams (jit::launch_combine_reduce_stage).
+    ::ht_ep::combine_reduce_teams_param_t launch_param{};
+    ::ht_ep::combine_reduce_param_t& p = launch_param.reduce;
     p.retained_slots = retained_slots;
     p.attn_output = attn_output;
     p.staging = staging;
@@ -3019,9 +3070,17 @@ ncclResult_t launch_combine_reduce_stage(
     p.col_end_int4 = col_end_int4;
     p.push_done = push_done;
     p.push_call = push_call;
+    launch_param.num_lsa_teams = 1;
+    if (remote != nullptr) {
+        launch_param.my_team = remote->my_team;
+        launch_param.num_lsa_teams = remote->num_lsa_teams;
+        launch_param.tokens_per_rank = remote->tokens_per_rank;
+        launch_param.g2s_tokens_per_rank = remote->g2s_tokens_per_rank;
+        launch_param.g2s_tokens = remote->g2s_tokens;
+    }
 
     return ::nccl_ep::ht::jit::launch_combine_reduce_stage(
-        row_bytes, static_cast<int>(grid), p, stream, combine_recipe, token_dtype, backward, flat);
+        row_bytes, static_cast<int>(grid), launch_param, stream, combine_recipe, token_dtype, backward, flat);
 }
 
 } // namespace ht

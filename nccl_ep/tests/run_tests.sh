@@ -235,6 +235,9 @@ run_fixed_rank_suite test_ll_epoch_protocol "EP LL Epoch Protocol Tests" 1
 run_fixed_rank_suite test_lamport_state     "EP Lamport Building Blocks Tests" 1
 run_fixed_rank_suite test_ll_group_epoch    "EP LL Group Epoch Tests"    4
 run_fixed_rank_suite test_ll_lamport_combine "EP LL Lamport Combine Tests"   4
+# Pull-push across LSA teams: four ranks in two LSA teams of two; the leg between teams runs over GIN.
+NCCL_LSA_TEAM_SIZE=2 NCCL_GIN_TYPE="${NCCL_GIN_TYPE:-3}" \
+    run_fixed_rank_suite test_ht_pull_push_multi_team "EP HT Pull-Push Multi-Team Tests" 4
 
 HT_EM_RERUN=1
 for mode in LOCAL_DUP NVLINK_DUP; do

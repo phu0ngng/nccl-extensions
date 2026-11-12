@@ -457,6 +457,30 @@ tests:
       NCCL_EP_HT_PULL_PUSH: "1"
       NCCL_LSA_TEAM_SIZE: "4"
 
+  # Pull-push across LSA teams: two nodes of four ranks, one LSA team each.
+  - name: test_ht_pull_push_multi_team
+    binary: "@bash"
+    args: >-
+      "${CI_PROJECT_DIR}/nccl_ep/ci/run_unit_test.sh"
+      "${NCCL_HOME}/test/nccl_ep/test_ht_pull_push_multi_team"
+    # np is ranks per node.
+    np: 4
+    nodes: 2
+    env:
+      NCCL_GIN_TYPE: "3"
+      # The bootstrap UID file must be visible from both nodes.
+      TMPDIR: "${CI_PROJECT_DIR}"
+
+  # The same on one node: four ranks in two LSA teams of two.
+  - name: test_ht_pull_push_multi_team_one_node
+    binary: "@bash"
+    args: >-
+      "${CI_PROJECT_DIR}/nccl_ep/ci/run_unit_test.sh"
+      "${NCCL_HOME}/test/nccl_ep/test_ht_pull_push_multi_team"
+    env:
+      NCCL_GIN_TYPE: "3"
+      NCCL_LSA_TEAM_SIZE: "2"
+
   # These LL regressions require exact world sizes.
   - name: test_ll_epoch_protocol
     binary: "@bash"

@@ -23,6 +23,8 @@ with this layout:
 - Hopper or Blackwell GPUs
 - CUDA, NCCL, and NCCL-EP artifacts compatible with the target machine
 - MPI (`mpirun` or `mpiexec`) for smoke, bench, and Python suites
+- An RDMA NIC with GIN (GDAKI) loopback for the single-node pull/push cases
+  across LSA teams in the unit and bench suites
 - The NCCL-EP Python package and its dependencies for the Python suite
 - GNU `timeout`, Bash 4+, and standard command-line utilities
 

@@ -16,6 +16,7 @@ exclusion without an explicit review.
 - [Fused NVFP4 combine global-scale derivation](nvfp4-combine-scale-fusion/README.md) — reverse TMA amax prepass with SMEM-stage reuse in the shared forward pipeline.
 - [Low-latency epoch ticketing](ll-epoch-ticketing/README.md) — graph-safe LL two-bank resource selection.
 - [HT EM pull dispatch + push combine](ht-em-pull-push/README.md) — local `recv_x_em`, fused local permute, sparse weights end-to-end.
+- [MR397: HT EM pull dispatch + push combine across LSA teams](397-ht-em-pull-push-multi-team/README.md) — RDMA put to the rail peer between teams, NVLink pull and push inside a team, reduce at the rail peer before the return put.
 - [Relative rank slot addressing for the LL dispatch staging buffer](ll-relative-rank-slot/README.md) — spreads per-rank write offsets to avoid receive-side camping.
 - [MXFP8 combine](mxfp8-combine/README.md) — FP8 E4M3 + E8M0 block scales fused into the local permute reduce; packed NVLink row, BF16 RDMA hop.
 - [MR343: HT EM push combine MXFP8](343-ht-em-combine-push-mxfp8/README.md) — MXFP8 quantize fused into the push combine reduce epilogue, dequantized in the final reduce; follow-up to the local-permute MXFP8 combine.
