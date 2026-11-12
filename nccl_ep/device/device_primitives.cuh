@@ -315,6 +315,18 @@ __device__ __forceinline__ void named_barrier_sync(int barrier, int threads) {
     asm volatile("bar.sync %0, %1;" :: "r"(barrier), "r"(threads) : "memory");
 }
 
+// named_barrier_sync that also returns whether pred is true in any participating thread.
+__device__ __forceinline__ bool named_barrier_or(int barrier, int threads, bool pred) {
+    int any;
+    asm volatile(
+        "{\n\t.reg .pred p, q;\n\tsetp.ne.s32 p, %1, 0;\n\tbar.red.or.pred q, %2, %3, p;\n\t"
+        "selp.s32 %0, 1, 0, q;\n\t}"
+        : "=r"(any)
+        : "r"(static_cast<int>(pred)), "r"(barrier), "r"(threads)
+        : "memory");
+    return any != 0;
+}
+
 __device__ __forceinline__ void st_release_block_shared(unsigned* ptr, unsigned value) {
     cuda::atomic_ref<unsigned, cuda::thread_scope_block> ready(*ptr);
     ready.store(value, cuda::memory_order_release);
@@ -488,6 +500,12 @@ __device__ __forceinline__ uint64_t ld_acquire_sys_global(const uint64_t* ptr) {
     return ret;
 }
 
+__device__ __forceinline__ uint32_t ld_acquire_sys_global(const uint32_t* ptr) {
+    uint32_t ret;
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(ret) : "l"(ptr));
+    return ret;
+}
+
 __device__ __forceinline__ int ld_acquire_global(const int* ptr) {
     int ret;
     asm volatile("ld.acquire.gpu.global.s32 %0, [%1];" : "=r"(ret) : "l"(ptr));
@@ -497,6 +515,12 @@ __device__ __forceinline__ int ld_acquire_global(const int* ptr) {
 __device__ __forceinline__ int ld_acquire_cta(const int* ptr) {
     int ret;
     asm volatile("ld.acquire.cta.s32 %0, [%1];" : "=r"(ret) : "l"(ptr));
+    return ret;
+}
+
+__device__ __forceinline__ uint32_t ld_acquire_cta(const uint32_t* ptr) {
+    uint32_t ret;
+    asm volatile("ld.acquire.cta.u32 %0, [%1];" : "=r"(ret) : "l"(ptr));
     return ret;
 }
 
@@ -598,12 +622,20 @@ __device__ __forceinline__ void st_release_sys_global(const int* ptr, int val) {
     asm volatile("st.release.sys.global.s32 [%0], %1;" ::"l"(ptr), "r"(val) : "memory");
 }
 
+__device__ __forceinline__ void st_release_sys_global(uint64_t* ptr, uint64_t val) {
+    asm volatile("st.release.sys.global.b64 [%0], %1;" ::"l"(ptr), "l"(val) : "memory");
+}
+
 __device__ __forceinline__ void st_release_gpu_global(const int* ptr, int val) {
     asm volatile("st.release.gpu.global.s32 [%0], %1;" ::"l"(ptr), "r"(val) : "memory");
 }
 
 __device__ __forceinline__ void st_release_cta(const int* ptr, int val) {
     asm volatile("st.release.cta.s32 [%0], %1;" ::"l"(ptr), "r"(val) : "memory");
+}
+
+__device__ __forceinline__ void st_release_cta(uint32_t* ptr, uint32_t val) {
+    asm volatile("st.release.cta.u32 [%0], %1;" ::"l"(ptr), "r"(val) : "memory");
 }
 
 //==============================================================================
@@ -616,6 +648,10 @@ __device__ __forceinline__ void st_relaxed_sys_global(const int* ptr, int val) {
 
 __device__ __forceinline__ void st_relaxed_sys_global(const uint64_t* ptr, uint64_t val) {
     asm volatile("st.relaxed.sys.global.u64 [%0], %1;" :: "l"(ptr), "l"(val) : "memory");
+}
+
+__device__ __forceinline__ void st_relaxed_sys_global(uint32_t* ptr, uint32_t val) {
+    asm volatile("st.relaxed.sys.global.u32 [%0], %1;" ::"l"(ptr), "r"(val) : "memory");
 }
 
 __device__ __forceinline__ void st_relaxed_gpu_global(uint64_t* ptr, uint64_t val) {

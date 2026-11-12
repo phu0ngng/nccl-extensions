@@ -597,18 +597,28 @@ inline size_t pull_static_smem_bytes(int payload_warps, int map_only_warps, bool
     return nccl_ep::align<size_t>(static_bytes, ::ht_ep::kPullStageAlign);
 }
 
+// pull_static_smem_bytes plus the RDMA warps' static smem (landing variant, 0 otherwise).
+inline size_t pull_static_smem_total(int payload_warps, int map_only_warps, bool flat, bool ordered,
+                                     size_t rdma_static_bytes) {
+    return nccl_ep::align<size_t>(
+        pull_static_smem_bytes(payload_warps, map_only_warps, flat, ordered) + rdma_static_bytes,
+        ::ht_ep::kPullStageAlign);
+}
+
 // Largest pull-warp count (payload + map_only_warps) whose smem fits the device cap. Each
 // payload warp holds one remote row in flight, so more warps is strictly better until the
 // cap. blocks_per_sm CTAs must be co-resident, so each gets 1/blocks_per_sm of the cap.
 // map_only_warps/map_smem_bytes (fused pull-count only) are the fixed MAP-warp-group
 // warp count and its smem (layout scratch + chunk ring), taken off the top.
+// rdma_static_bytes: static smem of the RDMA warps (landing variant), 0 otherwise.
 inline int pull_dispatch_warps(int hidden_int4, int scale_tma_row_bytes, size_t smem_optin,
                                int blocks_per_sm, size_t map_smem_bytes, int map_only_warps,
-                               bool flat, bool ordered) {
+                               bool flat, bool ordered, size_t rdma_static_bytes) {
     const size_t total_budget = smem_optin / static_cast<size_t>(std::max(1, blocks_per_sm));
     for (int warps = ::ht_ep::kPullDispatchMaxPullWarps; warps > map_only_warps; --warps) {
         const int payload_warps = warps - map_only_warps;
-        const size_t static_bytes = pull_static_smem_bytes(payload_warps, map_only_warps, flat, ordered);
+        const size_t static_bytes =
+            pull_static_smem_total(payload_warps, map_only_warps, flat, ordered, rdma_static_bytes);
         const size_t dynamic_bytes = payload_warps * pull_smem_bytes_per_warp(hidden_int4, scale_tma_row_bytes) +
                                       map_smem_bytes;
         if (static_bytes + dynamic_bytes <= total_budget) return warps;
@@ -653,24 +663,45 @@ inline int pull_scale_tma_row_bytes(int hidden_int4, ncclEpDispQuant_t recipe, i
     return scale_row_bytes;
 }
 
+// RDMA warps of the pull kernel: none within one LSA team, else the put/wait warps of a multi-team dispatch.
+inline std::string pull_rdma_roles_literal(const PullRemoteLanding* landing, const DispatchKernelSpec* kernel_spec,
+                                           int lsa_team_size, int send_blocks) {
+    if (landing == nullptr) {
+        return "::ht_ep::pull_rdma_none";
+    }
+    std::ostringstream t;
+    t << "::ht_ep::pull_rdma_roles<" << kernel_spec->payload_type_literal << ", " << landing->tokens_per_chunk << ", "
+      << landing->max_tokens_per_rank << ", " << landing->num_lsa_teams << ", " << lsa_team_size << ", "
+      << send_blocks << ", " << ::nccl_ep::jit::bool_literal(landing->forward_dispatch) << ", "
+      << landing->params->hidden_dim << ", " << landing->sf_bytes_per_token << ">";
+    return t.str();
+}
+
 inline std::string dispatch_pull_jit_source(int hidden_int4, int blocks_per_sm, ncclEpDispQuant_t recipe,
                                                int scale_int4_per_lane, int scale_tma_row_bytes,
                                                int pull_warps, bool fused_map,
                                                int top_k, int nRanks, int experts_per_rank, bool flat,
                                                bool overlap_map, int test_stall_us, bool signal, bool ordered,
-                                               int pool_buckets) {
+                                               int pool_buckets, const std::string& rdma_roles, int rdma_warps) {
     std::ostringstream src;
     if (test_stall_us > 0) {
         src << "#define NCCL_EP_TEST_PULL_TICKET0_STALL_US " << test_stall_us << "\n";
     }
     const int threads = flat ? pull_warps * 32
                              : ::ht_ep::pull_dispatch_threads(
-                                   pull_warps, ::ht_ep::pull_dispatch_pad_warps(signal, ordered, blocks_per_sm));
+                                   pull_warps, ::ht_ep::pull_dispatch_pad_warps(signal, ordered, blocks_per_sm)) +
+                                   rdma_warps * 32;
     src << "#include \"device/ht_ep.cuh\"\n"
         << "\n"
         << "extern \"C\" __launch_bounds__(" << threads << ", " << blocks_per_sm << ")\n"
-        << "__global__ void " << kDispatchPullJitEntryName << "(\n"
-        << "    const __grid_constant__ ::ht_ep::dispatch_pull_param_t p) {\n";
+        << "__global__ void " << kDispatchPullJitEntryName << "(\n";
+    // Across LSA teams the kernel takes the landing parameter, whose pull is p.
+    if (rdma_warps > 0) {
+        src << "    const __grid_constant__ ::ht_ep::dispatch_pull_teams_param_t tp) {\n"
+            << "  const ::ht_ep::dispatch_pull_param_t& p = tp.pull;\n";
+    } else {
+        src << "    const __grid_constant__ ::ht_ep::dispatch_pull_param_t p) {\n";
+    }
     if (flat) {
         src << "  ::ht_ep::dispatch_pull_flat<" << hidden_int4 << ", "
             << ::nccl_ep::jit::dispatch_recipe_literal(recipe) << ", " << scale_int4_per_lane
@@ -680,11 +711,12 @@ inline std::string dispatch_pull_jit_source(int hidden_int4, int blocks_per_sm, 
         return src.str();
     }
     src << "  ::ht_ep::dispatch_pull<" << hidden_int4 << ", " << pull_stage_literal(hidden_int4)
-        << ", " << ::nccl_ep::jit::dispatch_recipe_literal(recipe) << ", " << scale_int4_per_lane
+        << ", " << rdma_roles << ", " << ::nccl_ep::jit::dispatch_recipe_literal(recipe) << ", " << scale_int4_per_lane
         << ", " << scale_tma_row_bytes << ", " << pull_warps
         << ", " << (fused_map ? "true" : "false") << ", " << (signal ? "true" : "false")
         << ", " << blocks_per_sm << ">(\n"
         << "      p,\n"
+        << "      " << (rdma_warps > 0 ? "&tp" : "nullptr") << ",\n"
         << "      " << (fused_map ? std::to_string(top_k) : "p.top_k") << ",\n"
         << "      " << (fused_map ? std::to_string(experts_per_rank) : "p.experts_per_rank") << ",\n"
         << "      " << (fused_map ? std::to_string(nRanks) : "p.lsa_team_size") << ",\n"
@@ -694,9 +726,13 @@ inline std::string dispatch_pull_jit_source(int hidden_int4, int blocks_per_sm, 
 }
 
 inline ncclResult_t
-launch_dispatch_pull_variant(int num_blocks, int blocks_per_sm, ::ht_ep::dispatch_pull_param_t& param,
-                             ncclEpDispQuant_t recipe, cudaStream_t stream, bool nucs, bool* retry_residency) {
+launch_dispatch_pull_variant(int num_blocks, int blocks_per_sm, ::ht_ep::dispatch_pull_teams_param_t& launch_param,
+                             ncclEpDispQuant_t recipe, cudaStream_t stream, bool nucs, bool* retry_residency,
+                             const PullRemoteLanding* landing, const DispatchKernelSpec* kernel_spec) {
     static const int variant_identity = 0;
+    // One LSA team launches the pull parameters alone; across teams the landing parameter.
+    ::ht_ep::dispatch_pull_param_t& param = launch_param.pull;
+    void* const kernel_param = landing != nullptr ? static_cast<void*>(&launch_param) : static_cast<void*>(&param);
     assert((param.row_bytes % 16) == 0);
     const int hidden_int4 = param.row_bytes / 16;
     const bool signal = param.sig.tile_size > 0;
@@ -709,6 +745,11 @@ launch_dispatch_pull_variant(int num_blocks, int blocks_per_sm, ::ht_ep::dispatc
     // layout_ready != nullptr is what selects the fused pull-count MAP-warp-group variant;
     // the adapter (launch_dispatch_pull) sets every fused-count field together with it.
     const bool fused_map = param.layout_ready != nullptr;
+    if (landing != nullptr && (fused_map || param.flat || param.unfused_sync)) {
+        std::fprintf(stderr, "[nccl_ep jit] pull-push across LSA teams supports neither fused count, flat nor "
+                             "unfused sync\n");
+        return ncclInvalidArgument;
+    }
     const size_t blocks = static_cast<size_t>(num_blocks) * blocks_per_sm;
     const size_t flat_chunks = static_cast<size_t>(param.lsa_team_size) *
         nccl_ep::ceil_div(param.tokens_per_rank, ::nccl_ep::ht::kFlatMetadataChunkTokens);
@@ -755,20 +796,25 @@ launch_dispatch_pull_variant(int num_blocks, int blocks_per_sm, ::ht_ep::dispatc
     // Test only: NCCL_EP_TEST_PULL_STALL_US stalls the first pull ticket of each block (see ht_ep.cuh).
     const int test_stall_us = fused_map && !param.flat
         ? std::atoi(::nccl_ep::jit::env_value("NCCL_EP_TEST_PULL_STALL_US").c_str()) : 0;
+    const size_t rdma_static_bytes = landing != nullptr ? sizeof(::ht_ep::dispatch_rdma_smem_t) : 0;
     int pull_warps = pull_dispatch_warps(hidden_int4, scale_tma_row_bytes, smem_optin, blocks_per_sm,
-                                              map_smem_bytes, map_warps, param.flat, ordered);
+                                              map_smem_bytes, map_warps, param.flat, ordered, rdma_static_bytes);
     if (pull_warps == 0 && overlap_map) {
         overlap_map = false;
         map_warps = 0;
         map_smem_bytes = 0;
         pull_warps = pull_dispatch_warps(hidden_int4, scale_tma_row_bytes, smem_optin, blocks_per_sm,
-                                         map_smem_bytes, map_warps, param.flat, ordered);
+                                         map_smem_bytes, map_warps, param.flat, ordered, rdma_static_bytes);
     }
     if (pull_warps == 0) {
         std::fprintf(stderr, "[nccl_ep jit] dispatch-pull shared memory exceeds the device budget\n");
         return ncclInvalidArgument;
     }
 
+    const int send_blocks = landing != nullptr
+        ? pull_rdma_send_blocks(landing->max_tokens_per_rank / landing->tokens_per_chunk, num_blocks,
+                                ::ht_ep::kPullRdmaSendWarps)
+        : 0;
     const std::string variant_name = [&] {
         std::ostringstream name;
         name << "dispatch_pull_h" << hidden_int4 << "_b" << blocks_per_sm
@@ -795,13 +841,23 @@ launch_dispatch_pull_variant(int num_blocks, int blocks_per_sm, ::ht_ep::dispatc
         if (param.flat) {
             name << "_om" << overlap_map;
         }
+        if (landing != nullptr) {
+            name << "_rdma_lt" << landing->num_lsa_teams << "_chunk" << landing->tokens_per_chunk << "_maxt"
+                 << landing->max_tokens_per_rank << "_sb" << send_blocks
+                 << (landing->forward_dispatch ? "_fwd" : "_bwd")
+                 << "_hd" << landing->params->hidden_dim << "_sf" << landing->sf_bytes_per_token << "_payload"
+                 << kernel_spec->payload_cache_tag << "_ns" << param.lsa_team_size;
+        }
         return name.str();
     }();
+    const std::string rdma_roles =
+        pull_rdma_roles_literal(landing, kernel_spec, param.lsa_team_size, send_blocks);
+    const int rdma_warps = landing != nullptr ? ::ht_ep::kPullRdmaWarps : 0;
     const std::string source = dispatch_pull_jit_source(hidden_int4, blocks_per_sm, recipe, scale_int4_per_lane,
                                                         scale_tma_row_bytes, pull_warps, fused_map, param.top_k,
                                                         param.lsa_team_size, param.experts_per_rank, param.flat,
                                                         overlap_map, test_stall_us, signal, ordered,
-                                                        ordered ? pool_buckets : 0);
+                                                        ordered ? pool_buckets : 0, rdma_roles, rdma_warps);
 
     ::nccl_ep::jit::JitKernelVariant variant;
     variant.kernel_family = "ht_dispatch_pull";
@@ -816,17 +872,19 @@ launch_dispatch_pull_variant(int num_blocks, int blocks_per_sm, ::ht_ep::dispatc
     variant.num_blocks = num_blocks * blocks_per_sm;
     variant.block_dim = param.flat ? pull_warps * 32
                                    : ::ht_ep::pull_dispatch_threads(
-                                         pull_warps, ::ht_ep::pull_dispatch_pad_warps(signal, ordered, blocks_per_sm));
+                                         pull_warps, ::ht_ep::pull_dispatch_pad_warps(signal, ordered, blocks_per_sm)) +
+                                         rdma_warps * 32;
     const int payload_warps = pull_warps - map_warps;
     variant.dynamic_smem_bytes = pull_dynamic_smem_bytes(hidden_int4, scale_tma_row_bytes, payload_warps) +
         static_cast<int>(map_smem_bytes);
     if (!param.flat) {
         variant.expected_static_smem_bytes =
-            static_cast<int>(pull_static_smem_bytes(payload_warps, map_warps, false, ordered));
+            static_cast<int>(pull_static_smem_total(payload_warps, map_warps, false, ordered, rdma_static_bytes));
     }
     variant.nucs = nucs;
-    // The signaled kernel also waits grid-wide, in every mode.
-    variant.require_full_residency = (fused_map && !param.unfused_sync) || signal;
+    // The signaled kernel also waits grid-wide, in every mode. Across LSA teams pull warps spin on other GPUs'
+    // landing chunks.
+    variant.require_full_residency = (fused_map && !param.unfused_sync) || signal || landing != nullptr;
     variant.cooperative = variant.require_full_residency;
     // The driver does not start a cooperative launch beside its primary, so a programmatic one is plain; the
     // residency check above still holds the whole grid.
@@ -836,7 +894,8 @@ launch_dispatch_pull_variant(int num_blocks, int blocks_per_sm, ::ht_ep::dispatc
     }
 
     std::string error;
-    const ::nccl_ep::jit::JitKernelStatus status = ::nccl_ep::jit::launch_jit_kernel(variant, &param, stream, &error);
+    const ::nccl_ep::jit::JitKernelStatus status =
+        ::nccl_ep::jit::launch_jit_kernel(variant, kernel_param, stream, &error);
     if (status == ::nccl_ep::jit::JitKernelStatus::kInsufficientResidency && blocks_per_sm > 1) {
         *retry_residency = true;
         return ncclInvalidUsage;
@@ -856,15 +915,16 @@ launch_dispatch_pull_variant(int num_blocks, int blocks_per_sm, ::ht_ep::dispatc
 }
 
 inline ncclResult_t launch_dispatch_pull(
-    int num_blocks, ::ht_ep::dispatch_pull_param_t& param, ncclEpDispQuant_t recipe,
-    cudaStream_t stream, bool nucs) {
-    const int blocks_per_sm = pick_pull_blocks_per_sm(param.row_bytes / 16);
+    int num_blocks, ::ht_ep::dispatch_pull_teams_param_t& launch_param, ncclEpDispQuant_t recipe,
+    cudaStream_t stream, bool nucs, const PullRemoteLanding* landing, const DispatchKernelSpec* kernel_spec) {
+    const int blocks_per_sm = pick_pull_blocks_per_sm(launch_param.pull.row_bytes / 16);
     bool retry_residency = false;
     ncclResult_t result = launch_dispatch_pull_variant(
-        num_blocks, blocks_per_sm, param, recipe, stream, nucs, &retry_residency);
+        num_blocks, blocks_per_sm, launch_param, recipe, stream, nucs, &retry_residency, landing, kernel_spec);
     if (retry_residency) {
         retry_residency = false;
-        result = launch_dispatch_pull_variant(num_blocks, 1, param, recipe, stream, nucs, &retry_residency);
+        result = launch_dispatch_pull_variant(
+            num_blocks, 1, launch_param, recipe, stream, nucs, &retry_residency, landing, kernel_spec);
     }
     return result;
 }

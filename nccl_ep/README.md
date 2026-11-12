@@ -669,8 +669,11 @@ stream. All ranks must agree whether early layout outputs are requested.
 Flat expert counters use `ncclInt32`; the total receive counter accepts
 `ncclInt32` or `ncclInt64`. Flat layout does not provide expert offsets.
 
-Pull/push currently requires one LSA team, top-k at most 32, and at most 65535
-experts, with at most 128 ranks in the LSA team. It cannot be combined with the
+Pull/push runs within one LSA team or across LSA teams. Across teams, the leg
+between teams goes over RDMA (GIN) to the rail peer, and the leg inside a team
+stays an NVLink pull (dispatch) and push (combine). Pull/push requires top-k
+at most 32 and at most 65535 experts, with at most 128 ranks in the LSA team.
+It cannot be combined with the
 `NCCL_EP_HT_EM_LOCAL_DUP` or `NCCL_EP_HT_EM_NVLINK_DUP` overrides. Dispatch
 supports `NCCL_EP_DISP_QUANT_NONE` and `NCCL_EP_DISP_QUANT_FWD` (forwarded
 scales). Group-level transport and synchronization settings must match across
@@ -696,6 +699,23 @@ overrides disabled. The combine recipe is supplied per call and cannot be
 inferred at group creation; there is no automatic combine-time fallback.
 Backward weight tensors use the handle's top-k width. Each token's nonnegative
 expert IDs must be unique; duplicate-ID handling is tracked separately in #138.
+
+Across LSA teams, pull/push also has these limits; a violation returns
+`ncclInvalidUsage` or `ncclInvalidArgument`:
+
+- The expert-major layout and the forward combine only. The backward combine
+  and the flat layout stay within one LSA team. Fused metadata falls back to
+  the scan path.
+- No `NCCL_EP_OVERFLOW_DROP` and no `NCCL_EP_HT_UNFUSED_SYNC` (checked at group
+  creation).
+- `num_topk % 4 == 0`, and `num_topk` at most the experts of one LSA team.
+- Forward dispatch needs `topk_weights` on every rank, including one with no
+  tokens (an empty tensor). The check is per rank: a rank without them
+  returns `ncclInvalidArgument`, and its peers can wait for it without a
+  timeout.
+- Dispatch and combine share `NCCL_EP_TOKENS_PER_CHUNK`. The combine's static
+  shared memory grows with `(teams - 1) * max_chunks`; past 48 KiB it returns
+  `ncclInvalidArgument`, so many teams with a small chunk need a larger chunk.
 
 ### Eager mode
 

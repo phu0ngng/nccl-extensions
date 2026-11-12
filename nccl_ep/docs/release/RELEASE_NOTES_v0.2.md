@@ -15,6 +15,9 @@ team of at most 128 ranks, without explicit EM duplication modes. Unspecified
 top-k retains push/pull. Explicit flow and environment overrides remain supported.
 Invalid flow environment values warn and use the AUTO policy.
 
+Explicit pull/push also runs across LSA teams, with the expert-major layout
+and forward combine only; see the README for its other limits.
+
 MXFP8 combine is unsupported with pull/push and fails with an actionable error.
 Use explicit `NCCL_EP_HT_FLOW_PUSH_PULL` with expert-major local-permute
 (`zero_copy` AUTO/OFF, no duplication overrides) for this recipe. Pull/push

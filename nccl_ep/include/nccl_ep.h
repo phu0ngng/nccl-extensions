@@ -351,8 +351,11 @@ typedef struct {
     // MXFP8 combine requires explicit PUSH_PULL with expert-major local-permute;
     // PULL_PUSH returns ncclInvalidArgument for that recipe. NCCL_EP_HT_PULL_PUSH
     // overrides AUTO (0 = push/pull, 1 = pull/push).
-    // PUSH_PULL and PULL_PUSH support flat and expert-major layouts;
-    // PULL_PUSH requires a single LSA domain.
+    // PUSH_PULL and PULL_PUSH support flat and expert-major layouts. Across
+    // LSA domains, PULL_PUSH supports only expert-major with forward combine,
+    // and every rank must pass topk_weights to forward dispatch: a
+    // rank without them returns an error while its peers can wait (see README
+    // for its other limits).
     ncclEpHtFlow_t ht_flow;
     // HT metadata exchange. All ranks must resolve to the same policy;
     // inconsistent API or environment configuration is unsupported. An

@@ -79,3 +79,57 @@ TEST(HtGinSignalLayout, Combine) {
         }
     }
 }
+
+namespace {
+
+// Pull-push dispatch senders walk gin_dispatch_next_chunk, or by ordinal gin_dispatch_chunk_at up to
+// gin_dispatch_num_chunks. Every chunk is sent once, its signal matches gin_dispatch_chunk_slot and rides the
+// sender's context, and ids are unique within the sized pool.
+template <bool kTail, int C, int M>
+void check_dispatch_tail_signals(int teams) {
+    const int num_ids = gin_signals_per_phase(teams, gin_dispatch_chunks_for_ids(kTail, M, C), C);
+    std::set<std::pair<int, unsigned>> ids;
+    std::vector<int> sent(M, 0);
+    for (int channel = 0; channel < C; ++channel) {
+        int ordinal = 0;
+        for (int cidx = channel; cidx < M; cidx = gin_dispatch_next_chunk<kTail, C, M>(channel, cidx), ++ordinal) {
+            ++sent[cidx];
+            EXPECT_EQ((gin_dispatch_chunk_at<kTail, C, M>(channel, ordinal)), cidx) << "channel " << channel;
+            int slot_channel = -1;
+            int slot_ordinal = -1;
+            gin_dispatch_chunk_slot<kTail, C, M>(cidx, slot_channel, slot_ordinal);
+            EXPECT_EQ(slot_channel, channel) << "chunk " << cidx;
+            EXPECT_EQ(slot_ordinal, ordinal) << "chunk " << cidx;
+            // One receiver, team 0: every other team signals it.
+            for (int src = 1; src < teams; ++src) {
+                const gin_chunk_signal_t s = gin_dispatch_tail_signal<kTail, C, M>(src, 0, cidx, 0);
+                EXPECT_EQ(s.ctx_idx, gin_channel_ctx(channel, C));
+                if constexpr (!kTail) {
+                    // Channel order: the EM local-permute receiver uses gin_dispatch_chunk_signal.
+                    const gin_chunk_signal_t r = gin_dispatch_chunk_signal(src, 0, cidx, M, C, 0);
+                    EXPECT_EQ(s.ctx_idx, r.ctx_idx) << "src " << src << " chunk " << cidx;
+                    EXPECT_EQ(s.sig_id, r.sig_id) << "src " << src << " chunk " << cidx;
+                }
+                EXPECT_LT(s.sig_id, static_cast<unsigned>(num_ids));
+                EXPECT_TRUE(ids.insert({s.ctx_idx, s.sig_id}).second)
+                    << "src " << src << " chunk " << cidx << " id " << s.sig_id << " used twice";
+            }
+        }
+        EXPECT_EQ((gin_dispatch_num_chunks<kTail, C, M>(channel)), ordinal) << "channel " << channel;
+    }
+    for (int cidx = 0; cidx < M; ++cidx) {
+        EXPECT_EQ(sent[cidx], 1) << "chunk " << cidx;
+    }
+}
+
+}  // namespace
+
+TEST(HtGinSignalLayout, DispatchTokenOrderedTail) {
+    for (int teams : {2, 3, 8}) {
+        check_dispatch_tail_signals<false, 8, 32>(teams);
+        check_dispatch_tail_signals<true, 8, 16>(teams);
+        check_dispatch_tail_signals<true, 8, 32>(teams);
+        check_dispatch_tail_signals<true, 16, 64>(teams);
+        check_dispatch_tail_signals<true, 64, 128>(teams);
+    }
+}

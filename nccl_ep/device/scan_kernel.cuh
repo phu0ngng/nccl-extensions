@@ -224,10 +224,12 @@ fold_topk_idx_local_hits(const uint16_t* row, int num_topk, int local_expert_glo
 // * Accumulate `rank_sums` for each local rank in LSA team (rank-scan prefix sum)
 // * When `smem` is provided (FLAT rank-scan path), perform warp-reduce of the
 //   per-thread rank_sums
-template <int LSA_TEAM_SIZE, int NUM_MASK_WORDS, bool USE_TOPK_IDX = false>
+// * STORE_RAIL_MASK: also keep the masks of the rail sources' tokens, [source team, token]
+template <int LSA_TEAM_SIZE, int NUM_MASK_WORDS, bool USE_TOPK_IDX = false, bool STORE_RAIL_MASK = false>
 __device__ __forceinline__ void extract_lsa_ranks_meta(
     const uint8_t* input_routing_map,
     rank_mask_t<NUM_MASK_WORDS>* token_rank_mask,
+    typename nccl_ep::rail_rank_mask_t<LSA_TEAM_SIZE>::word_t* rail_rank_mask,
     bool* rdma_to_attn_map,
     const scan_geometry_t& g,
     int tokens_per_rank,
@@ -271,6 +273,15 @@ __device__ __forceinline__ void extract_lsa_ranks_meta(
 
         if (src_local_rank == local_rank) {
             rdma_to_attn_map[rdma_map_id] = rank_mask.any();
+            if constexpr (STORE_RAIL_MASK) {
+                using rail_t = nccl_ep::rail_rank_mask_t<LSA_TEAM_SIZE>;
+                const size_t rail_id = static_cast<size_t>(src_lsa_team) * tokens_per_rank + src_token_id;
+#pragma unroll
+                for (int w = 0; w < rail_t::kWords; w++) {
+                    rail_rank_mask[rail_id * rail_t::kWords + w] =
+                        static_cast<typename rail_t::word_t>(rank_mask.words[w]);
+                }
+            }
         }
     }
 
@@ -715,7 +726,7 @@ __device__ __forceinline__ void assign_recv_slots(
     }
 }
 
-template <int NUM_LSA_TEAMS, int NUM_THREADS_PER_BLOCK, int NUM_OF_BLOCKS, int LSA_TEAM_SIZE>
+template <int NUM_LSA_TEAMS, int NUM_THREADS_PER_BLOCK, int NUM_OF_BLOCKS, int LSA_TEAM_SIZE, bool USE_TOPK_IDX>
 __device__ __forceinline__ void fill_attn_to_rdma(
     const uint8_t* input_routing_map,
     bool* attn_to_rdma_map,
@@ -723,7 +734,8 @@ __device__ __forceinline__ void fill_attn_to_rdma(
     int num_of_tokens_per_rank,
     int experts_per_rank,
     int lsa_team,
-    int local_rank) {
+    int local_rank,
+    int num_topk) {
     if constexpr (NUM_LSA_TEAMS == 1) return;
 
     constexpr int NUM_OF_TOTAL_THREADS = NUM_THREADS_PER_BLOCK * NUM_OF_BLOCKS;
@@ -748,7 +760,17 @@ __device__ __forceinline__ void fill_attn_to_rdma(
 
         bool* attn_to_rdma_map_base_addr =
             attn_to_rdma_map + (current_token_local_id * (NUM_LSA_TEAMS - 1) + attn_lsa_id);
-        *attn_to_rdma_map_base_addr = bitmap_range_has_set_bit(bitmap_row, 0, experts_per_lsa_team);
+        if constexpr (USE_TOPK_IDX) {
+            constexpr int NUM_MASK_WORDS = nccl_ep::bit_words(LSA_TEAM_SIZE);
+            const int own_token_id =
+                (lsa_team * LSA_TEAM_SIZE + local_rank) * num_of_tokens_per_rank + current_token_local_id;
+            const uint16_t* topk_idx_row =
+                reinterpret_cast<const uint16_t*>(input_routing_map) + static_cast<size_t>(own_token_id) * num_topk;
+            *attn_to_rdma_map_base_addr = topk_idx_row_to_rank_mask<NUM_MASK_WORDS, LSA_TEAM_SIZE>(
+                topk_idx_row, num_topk, experts_per_lsa_team, experts_per_rank, token_lsa_team).any();
+        } else {
+            *attn_to_rdma_map_base_addr = bitmap_range_has_set_bit(bitmap_row, 0, experts_per_lsa_team);
+        }
     }
 }
 
@@ -1042,7 +1064,8 @@ template <
     bool ENABLE_EM_PERMUTE = false,
     int EXPERTS_PER_RANK = 0,
     typename EM_OUT_T = int32_t,  // dtype of em_padded_out_counts / em_out_offsets
-    bool USE_TOPK_IDX = false>  // pull dispatch: metadata is the uint16 topk_idx list, not a bitmap
+    bool USE_TOPK_IDX = false,  // pull dispatch: metadata is the uint16 topk_idx list, not a bitmap
+    bool STORE_RAIL_MASK = false>  // pull-push across LSA teams: also write rail_rank_mask
 __device__ __forceinline__ void scan_impl_flat(
     const uint8_t* input_routing_map,
     tmp_state_t* tmp,
@@ -1050,6 +1073,7 @@ __device__ __forceinline__ void scan_impl_flat(
     bool* rdma_to_attn_map,
     bool* attn_to_rdma_map,
     rank_mask_t<(LSA_TEAM_SIZE + 63) / 64>* token_rank_mask,
+    typename nccl_ep::rail_rank_mask_t<LSA_TEAM_SIZE>::word_t* rail_rank_mask,
     int32_t* num_of_tokens_for_experts,
     bool* local_expert_routing_map,
     int32_t* per_expert_token_counts,
@@ -1115,9 +1139,10 @@ __device__ __forceinline__ void scan_impl_flat(
 
     // Phase 1: rank tally (+ per-local-expert tally when EM-permute is enabled).
     // Passing &smem drives the warp-reduce of rank counts into smem.warp_rank_sums.
-    extract_lsa_ranks_meta<LSA_TEAM_SIZE, NUM_MASK_WORDS, USE_TOPK_IDX>(
+    extract_lsa_ranks_meta<LSA_TEAM_SIZE, NUM_MASK_WORDS, USE_TOPK_IDX, STORE_RAIL_MASK>(
         input_routing_map,
         token_rank_mask,
+        rail_rank_mask,
         rdma_to_attn_map,
         g,
         num_of_tokens_per_rank,
@@ -1234,14 +1259,15 @@ __device__ __forceinline__ void scan_impl_flat(
     // Inter-LSA-team fan-out only exists with >1 team; for a single team it is a
     // runtime no-op, and the divisor (NUM_LSA_TEAMS - 1) is 0 at compile time.
     if constexpr (NUM_LSA_TEAMS > 1) {
-        fill_attn_to_rdma<NUM_LSA_TEAMS, NUM_THREADS_PER_BLOCK, NUM_OF_BLOCKS, LSA_TEAM_SIZE>(
+        fill_attn_to_rdma<NUM_LSA_TEAMS, NUM_THREADS_PER_BLOCK, NUM_OF_BLOCKS, LSA_TEAM_SIZE, USE_TOPK_IDX>(
             input_routing_map,
             attn_to_rdma_map,
             g,
             num_of_tokens_per_rank,
             experts_per_rank,
             lsa_team,
-            local_rank);
+            local_rank,
+            em_top_k);
     }
 }
 
@@ -1272,9 +1298,10 @@ __device__ __forceinline__ void scan_impl_em(
 
     // EM pre-pass: no smem argument -> rank sums are skipped; only token_rank_mask
     // and rdma_to_attn_map are produced.
-    extract_lsa_ranks_meta<LSA_TEAM_SIZE, NUM_MASK_WORDS>(
+    extract_lsa_ranks_meta<LSA_TEAM_SIZE, NUM_MASK_WORDS, false, false>(
         input_routing_map,
         token_rank_mask,
+        /*rail_rank_mask=*/nullptr,
         rdma_to_attn_map,
         g,
         num_of_tokens_per_rank,
@@ -1287,14 +1314,15 @@ __device__ __forceinline__ void scan_impl_em(
     // Inter-LSA-team fan-out only exists with >1 team; for a single team it is a
     // runtime no-op, and the divisor (NUM_LSA_TEAMS - 1) is 0 at compile time.
     if constexpr (NUM_LSA_TEAMS > 1) {
-        fill_attn_to_rdma<NUM_LSA_TEAMS, NUM_THREADS_PER_BLOCK, NUM_OF_BLOCKS, LSA_TEAM_SIZE>(
+        fill_attn_to_rdma<NUM_LSA_TEAMS, NUM_THREADS_PER_BLOCK, NUM_OF_BLOCKS, LSA_TEAM_SIZE, false>(
             input_routing_map,
             attn_to_rdma_map,
             g,
             num_of_tokens_per_rank,
             experts_per_rank,
             lsa_team,
-            local_rank);
+            local_rank,
+            /*num_topk=*/0);
     }
 }
 
@@ -1338,6 +1366,9 @@ struct scan_flat_kernel_param_t {
     // ---- Pull dispatch output (null unless pull is enabled) ----
     int32_t* recv_slot_to_src;       // [num_recv] recv slot -> global source token id
     int32_t* srcpos_map;             // [num_recv, em_top_k] source top-k position of each hit (pull topk_idx)
+
+    // ---- Pull-push across LSA teams (null otherwise): [source team, token] masks of the rail sources ----
+    void* rail_rank_mask;
 };
 
 struct scan_em_kernel_param_t {

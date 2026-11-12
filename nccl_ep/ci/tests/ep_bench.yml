@@ -169,6 +169,33 @@ tests:
         env:
           NCCL_EP_HT_UNFUSED_SYNC: "1"
 
+  # Two nodes, one LSA team each: the leg between teams runs over GIN.
+  - name: ep_bench_high_throughput_pull_push_multi_team
+    binary: nccl_ep/ep_bench
+    features: [nccl_ep_ht]
+    nodes: 2
+    args: "--algorithm high-throughput --layout em --tokens 4096 ${common}"
+    env:
+      NCCL_EP_HT_PULL_PUSH: "1"
+    labels: [high_throughput, pull_push]
+    cases:
+      - {name_suffix: bf16}
+      - {name_suffix: mxfp8, args_append: "--dispatch-only --mxfp8"}
+
+  # The same on one node: four ranks in two LSA teams of two.
+  - name: ep_bench_high_throughput_pull_push_multi_team_one_node
+    binary: nccl_ep/ep_bench
+    features: [nccl_ep_ht]
+    np: 4
+    args: "--algorithm high-throughput --layout em --tokens 4096 ${common}"
+    env:
+      NCCL_EP_HT_PULL_PUSH: "1"
+      NCCL_LSA_TEAM_SIZE: "2"
+    labels: [high_throughput, pull_push]
+    cases:
+      - {name_suffix: bf16}
+      - {name_suffix: mxfp8, args_append: "--dispatch-only --mxfp8"}
+
   - name: ep_bench_high_throughput_fp32
     binary: nccl_ep/ep_bench
     features: [nccl_ep_ht]

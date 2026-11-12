@@ -939,7 +939,7 @@ struct ncclEpGroup {
         kLocalPermute = 0, // FLAT-dispatch + local_permute kernels
         kLocalDup = 1, // dispatch dedup + local_dup/local_reduce
         kNvlinkDup = 2, // in-kernel Expert-major scatter (sender duplicates over NVLink)
-        kPullPush = 3, // NVLink pull-dispatch + push-combine (single LSA team, EM or FLAT)
+        kPullPush = 3, // NVLink pull-dispatch + push-combine (EM or FLAT; across LSA teams EM over RDMA)
     };
     HtEmMode ht_em_mode;
 
@@ -984,6 +984,8 @@ struct ncclEpGroup {
         uint8_t** dispatch_push_count_meta_table_ptrs;
     // Fused pull-count metadata inboxes (one [count row | uint16 topk] row per source rank).
         uint8_t** pull_meta_ptrs;
+    // Pull-push across LSA teams: landing-buffer bases (RDMA window) of the LSA peers, by LSA rank.
+        std::vector<const uint8_t*> pull_landing_ptrs;
 
     // Local buffers (owned by this rank)
         void* expert_output_token;
@@ -995,6 +997,9 @@ struct ncclEpGroup {
 
     // Slot capacity of expert_output_token / expert_input_token.
         size_t token_staging_slots;
+        // Pull-push combine across LSA teams: offset of the [team, chunk] row arrival counters from the
+        // combine token staging base (0 when unused).
+        size_t combine_arrival_offset;
 
     // Sync flags (rank 0 allocates, others IPC-map)
         uint32_t* dispatch_lsa_S2G_flags;
@@ -1601,6 +1606,15 @@ init_ht_intranode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
     const size_t pull_meta_stride = nccl_ep::align<size_t>(pull_meta_row_bytes, 16);
     size_t pull_meta_aligned = group_pull_count_capable
         ? align_ipc(static_cast<size_t>(ep_group->nRanks) * pull_meta_stride) : 0;
+    // Pull-push across LSA teams (never pull-count capable): this region holds the per-(source team,
+    // chunk) combine row arrival counters instead.
+    const bool combine_arrival = pull_push && ep_group->rdma_team_size > 1;
+    if (combine_arrival) {
+        EP_HOST_ASSERT(!group_pull_count_capable && "combine arrival counters reuse the pull-count region");
+        pull_meta_aligned = align_ipc(static_cast<size_t>(ep_group->rdma_team_size) *
+                                      (ep_group->ht_aligned_max_tokens / ep_group->ht_combine_tokens_per_chunk) *
+                                      sizeof(uint32_t));
+    }
 
     struct StagingSegment {
         const char* name;
@@ -1656,10 +1670,13 @@ init_ht_intranode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
         ep_group->ht_buffers.ipc_dispatch_prob_offset + dispatch_prob_aligned;
     ep_group->ht_buffers.expert_output_meta_tables =
         mega_base + ep_group->ht_buffers.ipc_dispatch_meta_tables_offset;
-    // One-time zero of the count landing rows (bootstrap only; overwritten per round).
+    // One-time zero of the count landing rows, or of the combine arrival counters at the buffer end
+    // (bootstrap only; reset per round).
     CUDA_CHECK(cudaMemsetAsync(
-        ep_group->ht_buffers.expert_output_meta_tables + published_offset, 0,
-        dispatch_meta_tables_aligned - published_offset, stream));
+        combine_arrival ? mega_base + (mega_sz - pull_meta_aligned)
+                        : ep_group->ht_buffers.expert_output_meta_tables + published_offset,
+        0,
+        combine_arrival ? pull_meta_aligned : dispatch_meta_tables_aligned - published_offset, stream));
 
     ep_group->ht_buffers.ipc_combine_token_offset =
         ep_group->ht_buffers.ipc_dispatch_meta_tables_offset + dispatch_meta_tables_aligned;
@@ -1682,6 +1699,8 @@ init_ht_intranode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
         dispatch_meta_tables_aligned + combine_token_aligned + combine_prob_aligned;
     ep_group->ht_buffers.pull_meta_staging =
         group_pull_count_capable ? mega_base + ep_group->ht_buffers.ipc_pull_meta_offset : nullptr;
+    ep_group->ht_buffers.combine_arrival_offset =
+        combine_arrival ? ep_group->ht_buffers.ipc_pull_meta_offset - ep_group->ht_buffers.ipc_combine_token_offset : 0;
 
     // Host pointer arrays indexed by HT local rank within LSA team.
     size_t host_block_sz = sizeof(void*) * lsa_ranks + sizeof(float*) * lsa_ranks // dispatch prob
@@ -2319,9 +2338,21 @@ init_ht_internode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
 
     const int num_data_ctx = ep_group->gin_config.num_ctx_per_comm;
     const int max_chunk_per_rails = (rdma_team_size - 1) * max_chunks_per_rank;
+    // Pull-push dispatch sends from a subset of its blocks, so the same chunks ride fewer channels, and a
+    // token-ordered tail adds one signal per channel.
+    const bool pull_push_rdma = ep_group->ht_em_mode == ncclEpGroup::HtEmMode::kPullPush;
+    static_assert(NCCL_EP_HT_DISPATCH_N2N_WARPS != NCCL_EP_HT_COMBINE_N2N_WARPS,
+                  "gin_signals_per_phase_for tells dispatch from combine by the warp count");
     const auto gin_signals_per_phase_for = [&](unsigned int blocks, int warps) {
-        return ht_gin_signals::gin_signals_per_phase(rdma_team_size, max_chunks_per_rank,
-                                                     static_cast<int>(blocks) * warps);
+        int chunks = max_chunks_per_rank;
+        if (pull_push_rdma && warps == NCCL_EP_HT_DISPATCH_N2N_WARPS) {
+            blocks = nccl_ep::ht::pull_rdma_send_blocks(max_chunks_per_rank, static_cast<int>(blocks), warps);
+            const int channels = static_cast<int>(blocks) * warps;
+            const bool token_ordered_tail = ht_gin_signals::pull_rdma_token_ordered_tail(
+                channels, max_chunks_per_rank, NCCL_EP_HT_DISPATCH_GIN_WINDOW);
+            chunks = ht_gin_signals::gin_dispatch_chunks_for_ids(token_ordered_tail, max_chunks_per_rank, channels);
+        }
+        return ht_gin_signals::gin_signals_per_phase(rdma_team_size, chunks, static_cast<int>(blocks) * warps);
     };
     // A smaller EP group spreads the same chunks over fewer GIN contexts, so each context
     // carries more signals; each phase is sized by its narrowest configuration.
@@ -2419,12 +2450,24 @@ init_ht_internode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
         reqs.ginConnectionType = NCCL_GIN_CONNECTION_RAIL;
         reqs.ginContextCount = ep_group->gin_config.qps_per_rank; // reserved + data contexts
         // N2N window: up to GIN_WINDOW chunks of (3 WQEs/token + signal) per peer. Dispatch chunk == combine
-        // chunk with several LSA teams.
+        // chunk with several LSA teams. Pull-push dispatch sends from a subset of the blocks.
         // The smaller dispatch grid puts the most chunks on a channel.
-        const int min_dispatch_sms =
+        int dispatch_send_blocks =
             static_cast<int>(std::min(ep_group->fwd_sms.dispatch, ep_group->bwd_sms.dispatch));
+        int tail_chunks = 0;
+        if (ep_group->ht_em_mode == ncclEpGroup::HtEmMode::kPullPush) {
+            dispatch_send_blocks = nccl_ep::ht::pull_rdma_send_blocks(
+                max_chunks_per_rank, dispatch_send_blocks, NCCL_EP_HT_DISPATCH_N2N_WARPS);
+            // A token-ordered tail gives some channels one more chunk.
+            if (ht_gin_signals::pull_rdma_token_ordered_tail(
+                    dispatch_send_blocks * NCCL_EP_HT_DISPATCH_N2N_WARPS, max_chunks_per_rank,
+                    NCCL_EP_HT_DISPATCH_GIN_WINDOW)) {
+                tail_chunks = 1;
+            }
+        }
         const int chunks_per_channel =
-            nccl_ep::ceil_div<int>(max_chunks_per_rank, min_dispatch_sms * NCCL_EP_HT_DISPATCH_N2N_WARPS);
+            nccl_ep::ceil_div<int>(max_chunks_per_rank, dispatch_send_blocks * NCCL_EP_HT_DISPATCH_N2N_WARPS) +
+            tail_chunks;
         reqs.ginQueueDepth =
             std::min(chunks_per_channel, NCCL_EP_HT_DISPATCH_GIN_WINDOW) * (3 * ht_combine_tokens_per_chunk + 1);
         // Dispatch and the pull gate use sessions 0-1; combine uses one more at a pass-independent index.
@@ -2446,6 +2489,19 @@ init_ht_internode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
         total_gin_buffer_size,
         &ep_group->gin_config.nccl_window,
         0));
+
+    if (ep_group->ht_em_mode == ncclEpGroup::HtEmMode::kPullPush) {
+        ncclTeam lsa_team = ncclTeamLsa(ep_group->comm);
+        ep_group->ht_buffers.pull_landing_ptrs.assign(lsa_team_size, nullptr);
+        for (int i = 0; i < lsa_team_size; i++) {
+            void* peer_ptr = ep_group->gin_config.gin_base_ptr;
+            if (i != ep_group->lsa_rank) {
+                const int peer_global = ncclTeamRankToWorld(ep_group->comm, lsa_team, i);
+                NCCLCHECK(ncclGetPeerDevicePointer(ep_group->gin_config.nccl_window, 0, peer_global, &peer_ptr));
+            }
+            ep_group->ht_buffers.pull_landing_ptrs[i] = static_cast<const uint8_t*>(peer_ptr);
+        }
+    }
 
     ep_group->ht_buffers.internode_initialized = true;
     return ncclSuccess;
@@ -3270,16 +3326,22 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
             ep_group->ht_em_mode = ncclEpGroup::HtEmMode::kLocalPermute;
         }
         if (ep_group->ht_em_mode == ncclEpGroup::HtEmMode::kPullPush &&
-            ep_group->rdma_team_size > 1) {
-            fprintf(stderr,
-                    "ncclEpCreateGroup: HT pull-push flow is single-LSA-team only; "
-                    "rdma_team_size=%d is unsupported\n", ep_group->rdma_team_size);
-            return ncclInvalidUsage;
-        }
-        if (ep_group->ht_em_mode == ncclEpGroup::HtEmMode::kPullPush &&
             ep_group->lsa_team_size > kPullMaxLsaRanks) {
             fprintf(stderr, "NCCL EP: pull/push supports at most %d ranks in one LSA team\n", kPullMaxLsaRanks);
             return ncclInvalidUsage;
+        }
+        // Across LSA teams each rail peer waits for every row its teammates land or push, so no recv row
+        // may be dropped, and the head/tail sync stays fused into the pull and push kernels.
+        if (ep_group->ht_em_mode == ncclEpGroup::HtEmMode::kPullPush && ep_group->rdma_team_size > 1) {
+            if (ep_group->config.overflow_policy == NCCL_EP_OVERFLOW_DROP) {
+                fprintf(stderr,
+                        "ncclEpCreateGroup: pull-push across LSA teams does not support NCCL_EP_OVERFLOW_DROP\n");
+                return ncclInvalidUsage;
+            }
+            if (nccl_ep_env_flag_on(ep_group->env.ht_unfused_sync)) {
+                fprintf(stderr, "ncclEpCreateGroup: pull-push across LSA teams needs the fused head/tail sync\n");
+                return ncclInvalidUsage;
+            }
         }
         if (nccl_ep_env_verbose(ep_group->env)) {
             fprintf(stderr, "[nccl_ep] HT flow resolved to %s\n",
@@ -3940,6 +4002,11 @@ struct ncclEpHandle {
             // layout: [num_lsa_teams * max_send_tokens_per_rank * ranks_per_lsa_team]
             void* token_rank_mask;
 
+            // Pull-push across LSA teams: the masks of the rail sources' tokens, read by combine.
+            // dtype: nccl_ep::rail_rank_mask_t<ranks_per_lsa_team>
+            // layout: [num_lsa_teams * max_send_tokens_per_rank]
+            void* rail_rank_mask;
+
             // Local expert routing map: per-expert routing for tokens in this rank's buffer.
             // Used by subsequent expert MLP layers to route tokens to correct experts.
             // dtype: bool
@@ -4318,6 +4385,7 @@ struct HtBlockLayout {
     // global_routing_map and scan-only scratch are group-scoped; not part of handle_mem.
     size_t sz_r2a, sz_a2r, sz_ler, sz_ntfe, sz_wire_pos;
     size_t sz_s2d, sz_rank_mask, sz_scan_tmp;
+    size_t sz_rank_mask_handle; // pull-push across LSA teams: the rail sources' masks combine reads
     size_t sz_topk_idx; // cached topk_idx (uint16 under pull-push, int32 expert ids elsewhere)
     size_t sz_pec_active; // EM only
     size_t sz_eto; // EM only
@@ -4400,6 +4468,9 @@ struct HtBlockLayout {
         L.sz_rank_mask = count_mode_capable ? 0 : align256(
             static_cast<size_t>(rdma_team_size) * max_tokens * lsa_team_size *
             nccl_ep::ht::get_rank_mask_elem_size(lsa_team_size));
+        L.sz_rank_mask_handle = (!count_mode_capable && needs_pull_buffers && rdma_team_size > 1)
+            ? align256(static_cast<size_t>(rdma_team_size) * max_tokens * nccl_ep::rail_rank_mask_bytes(lsa_team_size))
+            : 0;
         // Size for device_sm_count blocks: the upper bound on the preprocessing
         // scan's block count (ep_group->preprocess_num_sms, incl. any
         // NCCL_EP_PREPROCESS_NUM_SMS override) so the buffer always fits.
@@ -4490,7 +4561,7 @@ struct HtBlockLayout {
                            (ep_group->nRanks + num_experts) * sizeof(int32_t))
                 : 0;
         L.zero_region = L.sz_r2a + L.sz_a2r + L.sz_ler + L.sz_ntfe;
-        L.no_memset_region = L.sz_topk_idx + L.sz_pec_active + L.sz_eto +
+        L.no_memset_region = L.sz_topk_idx + L.sz_rank_mask_handle + L.sz_pec_active + L.sz_eto +
                              L.sz_emuf_group_buf + L.sz_emuf_group_count + L.sz_flat2em_slot_map +
                              L.sz_count_scratch + L.sz_recv_slot_to_src +
                              L.sz_pull_count_own_row + L.sz_pull_count_cached_rows +
@@ -5049,6 +5120,8 @@ ht_init_handle(ncclEpHandle_t handle, ncclEpGroup_t ep_group, const ncclEpTensor
         (L.sz_scan_tmp > 0) ? ep_group->ht_buffers.scan_scratch.preprocessing_scan_tmp : nullptr;
     handle->ht.topk_idx = (L.sz_topk_idx > 0) ? reinterpret_cast<void*>(ptr + offset) : nullptr;
     offset += L.sz_topk_idx;
+    handle->ht.rail_rank_mask = (L.sz_rank_mask_handle > 0) ? reinterpret_cast<void*>(ptr + offset) : nullptr;
+    offset += L.sz_rank_mask_handle;
     // EM remap counts/offsets live in handle_mem (EM only; FLAT must not read them).
     handle->ht.per_expert_counts_active =
         (L.sz_pec_active > 0) ? reinterpret_cast<int32_t*>(ptr + offset) : nullptr;
@@ -5968,6 +6041,7 @@ ncclResult_t ncclEpUpdateHandle(
             handle->ht.rdma_to_attn_map,
             handle->ht.attn_to_rdma_map,
             handle->ht.token_rank_mask,
+            handle->ht.rail_rank_mask,
             handle->ht.num_tokens_for_experts,
             pull ? nullptr : handle->ht.local_expert_routing_map,
             per_expert_counts_device,
@@ -6340,7 +6414,7 @@ static ncclResult_t launch_ll_with_weight_type(
     }
 }
 
-// The signals need one NVLink domain: a group of several LSA teams has no pull-push flow.
+// The signals need one NVLink domain: signals across LSA teams are not supported.
 static ncclResult_t requireSignalSingleLsaTeam(ncclEpGroup_t group, const char* call, const char* signal) {
     if (!is_internode_available(group)) {
         return ncclSuccess;
@@ -6447,6 +6521,57 @@ static ncclResult_t resolveDispatchSignal(
                                        signal_tensor));
     args.tile_size = tile_size;
     args.signal = static_cast<int32_t*>(signal_tensor.data);
+    return ncclSuccess;
+}
+
+// Pull-push across LSA teams: set the RDMA put parameters and describe the landing buffers that the pull
+// kernel reads. A landing slot is [token rows | topk_weights rows (original order) | scale rows].
+static ncclResult_t setup_pull_landing(
+    ncclEpGroup_t group,
+    ncclEpHandle_t handle,
+    nccl_ep::ht::DispatchParams& params,
+    const ncclEpTensor_t* topk_weights,
+    bool forward_dispatch,
+    int sf_bytes_per_token,
+    ncclDataType_t token_dtype,
+    nccl_ep::ht::PullRemoteLanding* landing) {
+    if (handle->layout != NCCL_EP_LAYOUT_EXPERT_MAJOR) {
+        fprintf(stderr, "ncclEpDispatch: pull-push across LSA teams supports only the expert-major layout\n");
+        return ncclInvalidUsage;
+    }
+    if (handle->num_topk % 4 != 0) {
+        fprintf(stderr, "ncclEpDispatch: pull-push across LSA teams needs num_topk %% 4 == 0 (num_topk=%d)\n",
+                handle->num_topk);
+        return ncclInvalidArgument;
+    }
+    // A token's landing rows must fit the staging entry sized at group creation.
+    const int experts_per_lsa_team = group->num_local_experts * group->lsa_team_size;
+    if (handle->num_topk > experts_per_lsa_team) {
+        fprintf(stderr,
+                "ncclEpDispatch: pull-push across LSA teams needs num_topk=%d <= %d (experts per LSA team)\n",
+                handle->num_topk, experts_per_lsa_team);
+        return ncclInvalidArgument;
+    }
+    params.compact_prob = true;
+    params.wire_prob_floats = forward_dispatch ? handle->num_topk : 0;
+    if (forward_dispatch) {
+        // Rank-local: every rank, including one with an empty recv, must pass weights.
+        if (topk_weights == nullptr || topk_weights->win_hdl == ncclWindow_t{}) {
+            fprintf(stderr, "ncclEpDispatch: pull-push across LSA teams needs topk_weights\n");
+            return ncclInvalidArgument;
+        }
+        params.nccl_prob_window = topk_weights->win_hdl;
+        params.mr_info.attn_input_prob_offset = topk_weights->win_offset;
+    }
+    params.mr_info.bytes_per_entry = group->config.max_token_bytes + params.wire_prob_floats * sizeof(float);
+    landing->peer_ptrs = group->ht_buffers.pull_landing_ptrs.data();
+    landing->params = &params;
+    landing->max_tokens_per_rank = group->ht_aligned_max_tokens;
+    landing->tokens_per_chunk = handle->ht.dispatch_tokens_per_chunk;
+    landing->num_lsa_teams = group->rdma_team_size;
+    landing->sf_bytes_per_token = sf_bytes_per_token;
+    landing->forward_dispatch = forward_dispatch;
+    landing->token_dtype = token_dtype;
     return ncclSuccess;
 }
 
@@ -7956,6 +8081,25 @@ ncclResult_t ncclEpDispatch(
                 const void* const* peer_in = nullptr;
                 const float* const* peer_w = nullptr;
                 const void* const* peer_scale = nullptr;
+                // Across LSA teams, a rank without tokens has empty, unbound inputs: bind them to the
+                // staging where its teammates' inputs are, so it pulls their rows from there.
+                ncclEpTensor_t x_empty, scales_empty, topk_weights_empty;
+                auto bind_empty = [&](const ncclEpTensor_t*& t, ncclEpTensor_t* storage, size_t offset) {
+                    if (!is_lsa_only && t != nullptr && t->win_hdl == ncclWindow_t{}) {
+                        tensor_temp_copy(storage, t);
+                        storage->win_hdl = group->gin_config.nccl_window;
+                        storage->win_offset = offset;
+                        t = storage;
+                    }
+                };
+                bind_empty(x, &x_empty, group->gin_config.token_staging_offset);
+                if (scales_forward) {
+                    bind_empty(scales, &scales_empty,
+                               group->gin_config.token_staging_offset + token_staging_region_bytes);
+                }
+                if (forward_dispatch) {
+                    bind_empty(topk_weights, &topk_weights_empty, group->gin_config.dense_prob_offset);
+                }
                 // Each source operand can independently use its registered window
                 // or the group staging region. Copies are ordered before the LSA
                 // head gate, which makes them visible before any peer pulls them.
@@ -7979,6 +8123,15 @@ ncclResult_t ncclEpDispatch(
                 int stage_weights_count = 0;
                 if (forward_dispatch && topk_weights != nullptr) {
                     if (topk_weights->win_hdl != ncclWindow_t{}) {
+                        // Across LSA teams, weights outside a user window are read from the group's window.
+                        if (!is_lsa_only && !tensorUsesExternalWindow(group, topk_weights) &&
+                            handle->num_tokens > 0) {
+                            CUDA_CHECK(cudaMemcpyAsync(
+                                static_cast<uint8_t*>(group->gin_config.gin_base_ptr) + topk_weights->win_offset,
+                                topk_weights->data,
+                                static_cast<size_t>(handle->num_tokens) * handle->num_topk * sizeof(float),
+                                cudaMemcpyDeviceToDevice, stream));
+                        }
                         if (deliver_weights) {
                             NCCLCHECK(buildIntranodePtrArray<float>(group, topk_weights, win_weights));
                             peer_w = win_weights.data();
@@ -8119,6 +8272,14 @@ ncclResult_t ncclEpDispatch(
                     }
                     pull_caller_recv_total = recv_total_tensor ? recv_total_tensor->data : nullptr;
                 }
+                // Several LSA teams: the pull kernel also puts the rows bound to other teams into the rail
+                // peers' landing buffers and reads them over NVLink.
+                nccl_ep::ht::PullRemoteLanding landing{};
+                if (!is_lsa_only) {
+                    NCCLCHECK(setup_pull_landing(
+                        group, handle, params, topk_weights, forward_dispatch, sf_bytes_per_token, x->datatype,
+                        &landing));
+                }
                 const auto output_id_kind = resolveRecvTopkIdxKind(
                     layout_info ? layout_info->recv_topk_idx_kind : NCCL_EP_EXPERT_ID_AUTO);
                 if (signal_args.tile_size > 0) {
@@ -8193,7 +8354,8 @@ ncclResult_t ncclEpDispatch(
                     signal_args.tile_size > 0 && fused_head,
                     stage_weights_src,
                     group->ht_buffers.expert_output_prob,
-                    stage_weights_count));
+                    stage_weights_count,
+                    is_lsa_only ? nullptr : &landing));
             } else {
                 // Compact decode fills flat2em with packed local IDs. The permute
                 // replaces them with EM slots in the same weight order. Dense count
@@ -8896,17 +9058,19 @@ ncclResult_t ncclEpCombine(
                    "HT compact BWD combine: output width must match handle top-k");
         }
         const bool comb_push = ht_comb_push_enabled(group, handle);
-        // Push combine is single-LSA-team only (kPullPush enforces this at group creation).
-        // Fail loudly if a multi-team handle reaches here instead of silently running a
-        // different combine path.
-        if (comb_push && !is_lsa_only) {
-            fprintf(stderr, "ncclEpCombine: NCCL_EP_HT_PULL_PUSH push combine is single-LSA-team only\n");
+        // Push combine across LSA teams covers the forward EM combine; fail loudly otherwise instead of
+        // silently running a different combine path.
+        if (comb_push && !is_lsa_only && (backward_combine || handle->layout != NCCL_EP_LAYOUT_EXPERT_MAJOR)) {
+            fprintf(stderr,
+                    "ncclEpCombine: NCCL_EP_HT_PULL_PUSH push combine across LSA teams supports only the "
+                    "forward expert-major combine\n");
             return ncclInvalidUsage;
         }
         // MXFP8 quantization is fused into the expert-major reduce: local_permute_reduce
-        // (local-permute) or combine_push (push combine). Any other layout or EM mode has no
-        // kernel that could produce FP8+E8M0, so reject instead of silently transporting BF16.
-        if (mxfp8_combine && !em_permute_combine) {
+        // (local-permute) or combine_push (push combine within one LSA team). Any other layout or
+        // EM mode has no kernel that could produce FP8+E8M0, so reject instead of silently
+        // transporting BF16.
+        if (mxfp8_combine && (!em_permute_combine || (comb_push && !is_lsa_only))) {
             fprintf(
                 stderr,
                 "NCCL EP error: MXFP8 combine requires the expert-major local-permute or push path. "
@@ -8930,9 +9094,10 @@ ncclResult_t ncclEpCombine(
             return ncclInvalidUsage;
         }
         if (comb_push) {
-            // Push EM combine (single LSA team): each expert rank locally reduces its K em
-            // copies and pushes the row (MXFP8: quantized to the packed row) into the destination
-            // attn rank's staging over NVLink; a final team_size reduce writes attn_output.
+            // Push EM combine: each expert rank locally reduces its K em copies and pushes the row
+            // (MXFP8: quantized to the packed row) into the destination attn rank's staging over
+            // NVLink; a final team_size reduce writes attn_output. Across LSA teams the push goes to
+            // the source's rail peer in this team, which RDMA-returns one reduced row per source team.
             const int row_bytes = hidden * ncclTypeSize(x->datatype);
             if (row_bytes <= 0 || (row_bytes % 16) != 0) {
                 return ncclInvalidArgument; // int4-vectorized row copy requires 16B-aligned row
@@ -8950,12 +9115,40 @@ ncclResult_t ncclEpCombine(
             // Expert-major drop: combine_push flags pushed rows; the reduce skips unflagged ones.
             int32_t* retained_slots = ht_combine_retained_slots(group, handle);
             const bool em_drop = handle->layout == NCCL_EP_LAYOUT_EXPERT_MAJOR && retained_slots != nullptr;
+            nccl_ep::ht::CombinePushRdma push_rdma{};
+            if (!is_lsa_only) {
+                push_rdma.red_tokens = group->ht_buffers.combine_gin_RED_tokens;
+                push_rdma.rdma_to_attn_map = handle->ht.rdma_to_attn_map;
+                push_rdma.rail_rank_mask = handle->ht.rail_rank_mask;
+                push_rdma.expected_gin_flag_val = group->ht_buffers.combine_expected_gin_flag_val;
+                push_rdma.window = group->gin_config.nccl_window;
+                push_rdma.gin_base_ptr = group->gin_config.gin_base_ptr;
+                push_rdma.signals_base = group->gin_config.signals_base;
+                push_rdma.combine_signal_offset = group->gin_config.combine_signal_offset;
+                push_rdma.red_token_offset = group->gin_config.combine_red_token_offset;
+                push_rdma.g2s_token_offset = group->gin_config.combine_g2s_token_offset;
+                push_rdma.guard_offset = group->gin_config.combine_guard_offset;
+                push_rdma.guard_enabled = !nccl_ep_env_flag_on(group->env.disable_guard);
+                push_rdma.arrival_offset = group->ht_buffers.combine_arrival_offset;
+                push_rdma.num_lsa_teams = group->rdma_team_size;
+                push_rdma.lsa_team = group->rdma_rank;
+                push_rdma.tokens_per_chunk = group->ht_combine_tokens_per_chunk;
+                push_rdma.max_tokens_per_rank = group->ht_aligned_max_tokens;
+            }
             // Peer staging + flag (+ backward prob-staging) base pointers ride the kernel
             // launch arg (marshaled per call), so there is no shared host staging to race.
             // The push closes with the LSA tail barrier, so a reduce that waits for the push to complete reads staging
             // rows every team member has finished writing. A signaled push lets its reduce in at entry and frees its
             // SMs as its blocks finish; the reduce counts its call, lets the next launch in, waits on the push's done
             // word and completes after the push.
+            nccl_ep::ht::CombineRemoteRows remote_rows{};
+            if (!is_lsa_only) {
+                remote_rows.g2s_tokens = group->ht_buffers.combine_gin_G2S_tokens;
+                remote_rows.my_team = group->rdma_rank;
+                remote_rows.num_lsa_teams = group->rdma_team_size;
+                remote_rows.tokens_per_rank = static_cast<int>(group->config.max_dispatch_tokens_per_rank);
+                remote_rows.g2s_tokens_per_rank = group->ht_aligned_max_tokens;
+            }
             uint32_t* const push_done = signal_args.ready != nullptr ? group->ht_buffers.combine_push_done : nullptr;
             if (push_done != nullptr && group->ht_buffers.combine_push_done_stale) {
                 fprintf(stderr, "ncclEpCombine: a signaled combine reduce failed to launch on this group; "
@@ -9006,7 +9199,8 @@ ncclResult_t ncclEpCombine(
                     &group->last_combine_push_launch,
                     done,
                     // The push of a row's first chunk counts the call and stamps its rows.
-                    em_drop && chunk_begin == 0 ? group->ht_buffers.combine_push_call : nullptr);
+                    em_drop && chunk_begin == 0 ? group->ht_buffers.combine_push_call : nullptr,
+                    is_lsa_only ? nullptr : &push_rdma);
             };
             const auto reduce = [&](int col_begin_int4, int col_end_int4, unsigned int shuffle_sms, bool gather_weights,
                                     uint32_t* done) {
@@ -9033,7 +9227,8 @@ ncclResult_t ncclEpCombine(
                     col_begin_int4,
                     col_end_int4,
                     done,
-                    em_drop ? group->ht_buffers.combine_push_call : nullptr);
+                    em_drop ? group->ht_buffers.combine_push_call : nullptr,
+                    is_lsa_only ? nullptr : &remote_rows);
             };
             const int row_int4 = row_bytes / 16;
             // Push combine is a comm kernel (NVLink push), so it uses the combine SM budget.

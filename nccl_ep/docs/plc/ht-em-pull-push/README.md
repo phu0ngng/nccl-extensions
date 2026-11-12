@@ -584,7 +584,7 @@ pass delivered.
   of 232320 B (112 B less than 16 B-aligned rows), pull dispatch 232192 B flat
   and 232064 B expert-major (208 B and 224 B less). No model shape is near
   these limits.
-- **Multi-team.** `num_lsa_teams > 1` on the backlog.
+- **Multi-team.** Done in [MR !397](../397-ht-em-pull-push-multi-team/README.md).
 - **`QUANT_FWD` scale-row registers.** `ScaleInt4PerLane` is JIT-sized to
   the actual row; very large rows should chunk through a register-tile loop
   (load tile -> scatter -> advance) to bound register pressure.
