@@ -2,7 +2,7 @@ nccl_ep:
   module: nccl._extensions.bindings.nccl_ep
   data:
     versions:
-    - - 0.2.0
+    - - 0.3.0
     headers:
     - nccl_ep.h
     patterns:
@@ -36,6 +36,10 @@ nccl_ep:
       return: ep_group
       except?: 0
     ncclEpGroupDestroy: {}
+    ncclEpGroupSetTimeout: {}
+    ncclEpGroupGetTimeout:
+      return: timeout_ns
+      except?: 0
 
     # Tensor lifecycle.
     ncclEpTensorAlloc: {}

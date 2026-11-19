@@ -6,6 +6,7 @@ exclusion without an explicit review.
 
 ## PLCs
 
+- [456: Runtime LL group wait timeouts](456-ll-group-timeout/README.md) — runtime C/Python timeout control, capture semantics, conversion safety, and API alternatives.
 - [375: Hierarchical dispatch](375-ll-hierarchical-dispatch/README.md) — illustrated design, shared protocol, selection policy, kernel walkthrough, and performance evidence.
 
 - [429: HT dispatch and combine readiness signals](429-ht-signals/README.md) - per-tile dispatch and per-chunk combine flags for expert-major pull-push, and the combine as one programmatic chain.
