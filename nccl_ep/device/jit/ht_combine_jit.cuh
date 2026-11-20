@@ -584,9 +584,9 @@ inline ncclResult_t launch_combine_push(
     }
     const int chunk_size = ::ht_ep::combine_push_chunk_size(row_int4, requested_int4);
     const int kernel_chunk_size = mxfp8 ? 0 : chunk_size;
-    // Test only: NCCL_EP_TEST_COMBINE_PUSH_TMA_STORE keeps the TMA store in teams below the direct-store threshold.
+    // Test only: NCCL_EP_TEST_COMBINE_PUSH_TMA_STORE keeps the TMA store where the push would store directly.
     const bool direct_store = !param.flat &&
-        ::ht_ep::combine_push_direct_store(param.lsa_team_size, hidden_int4, kernel_chunk_size) &&
+        ::ht_ep::combine_push_direct_store(param.lsa_team_size, hidden_int4, kernel_chunk_size, signaled) &&
         !::nccl_ep::jit::env_flag_enabled("NCCL_EP_TEST_COMBINE_PUSH_TMA_STORE");
     // Lanes per slot: a warp, or a narrower group for a chunk narrower than the row's tile.
     const int lanes = param.flat ? 32 : ::ht_ep::combine_push_group_threads(hidden_int4, kernel_chunk_size, top_k);
@@ -710,7 +710,8 @@ inline ncclResult_t launch_combine_push(
     variant.nucs = nucs;
     variant.programmatic = signaled;
     // A signaled push starts on SMs that a max-shared-memory GEMM just left, and would keep their minimum-L1 split.
-    variant.prefer_max_l1 = signaled;
+    // The TMA store needs its smem buffers.
+    variant.prefer_max_l1 = signaled && direct_store;
 
     std::string error;
     const ::nccl_ep::jit::JitKernelStatus status =

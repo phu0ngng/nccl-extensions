@@ -8,6 +8,7 @@
 #include "test_common.h"
 #include "../nccl_ep_test_internal.h"
 #include "device/device_primitives.cuh"
+#include "device/ht_ep.cuh"
 #include <cuda/ptx>
 #include <algorithm>
 #include <cstdint>
@@ -624,10 +625,10 @@ protected:
 // The signaled forward dispatch writes the plain one's rows, weights and scales into poisoned outputs and flags every
 // tile, and a programmatic consumer sees each tile's final rows once flagged; the signaled backward equals the plain
 // one bitwise. The signaled combine, forward and backward, equals the plain one bitwise in chunks of the tile_cols,
-// published before the push or during it with the last rank late, while the env names another chunk. With
-// NCCL_EP_HT_COMBINE_PUSH_LAST_CHUNK_SMS set, a row of several chunks, and no other, splits the combine, and each
-// reduce's call word then equals its push's done word. A fixed group also replays a graph of the signaled forward
-// dispatch and combine.
+// published before the push or during it with the last rank late, while the env names another chunk. One-tile and
+// narrow chunks of a fixed row also run through the TMA store. With NCCL_EP_HT_COMBINE_PUSH_LAST_CHUNK_SMS set, a row
+// of several chunks, and no other, splits the combine with either store, and each reduce's call word then equals its
+// push's done word. A fixed group also replays a graph of the signaled forward dispatch and combine.
 TEST_P(SignalCaseTest, MatchesPlain) {
     if (c_.sizing == Sizing::Drop) {
         // Every staging row first holds a token of the spread routing, which drops none: a token the skewed routing
@@ -707,17 +708,27 @@ TEST_P(SignalCaseTest, MatchesPlain) {
         return;
     }
 
-    std::vector<int> widths = {c_.chunk};
+    struct Pass {
+        int tile_cols;
+        const char* tma_store;  // NCCL_EP_TEST_COMBINE_PUSH_TMA_STORE; null: unset
+    };
+    std::vector<Pass> passes = {{c_.chunk, nullptr}};
     if (c_.chunk == 0) {
-        widths = {kPushTileElems, nccl_ep::align(c_.hidden, kPushTileElems)};
+        passes = {{kPushTileElems, nullptr},
+                  {nccl_ep::align(c_.hidden, kPushTileElems), nullptr},
+                  {kPushTileElems, "1"}};
     }
     if (c_.narrow > 0) {
-        widths.push_back(c_.narrow);
+        passes.push_back({c_.narrow, nullptr});
+        passes.push_back({c_.narrow, "1"});
     }
-    for (int tile_cols : widths) {
+    for (const Pass& pass : passes) {
+        const int tile_cols = pass.tile_cols;
         ScopedEnvVar push_chunk(kChunkEnv, tile_cols == kPushTileElems ? "0" : "1024");
+        ScopedEnvVar tma_store("NCCL_EP_TEST_COMBINE_PUSH_TMA_STORE", pass.tma_store);
         const int chunks = nccl_ep::ceil_div(c_.hidden, tile_cols);
         const ncclEpSignal_t sig = make_signal(chunks, tile_cols);
+        const std::string store = pass.tma_store != nullptr ? ", TMA store" : "";
         for (bool backward : {false, true}) {
             uint32_t before[4] = {};
             NCCL_ASSERT(ncclEpGroup_test_getCombinePushDone(group_, before));
@@ -728,23 +739,29 @@ TEST_P(SignalCaseTest, MatchesPlain) {
                 late_chunk_ = done ? -1 : chunks - 1;
                 ASSERT_NO_FATAL_FAILURE(expect_signaled_matches(
                     sig, backward, base,
-                    "tile_cols " + std::to_string(tile_cols) + (backward ? " backward" : " forward") +
+                    "tile_cols " + std::to_string(tile_cols) + store + (backward ? " backward" : " forward") +
                         (done ? ", published before" : ", published during")));
             }
             producer_done_ = false;
             late_chunk_ = -1;
+            bool direct = false;
+            ncclEpGroup_test_getLastCombinePushLaunch(group_, nullptr, nullptr, nullptr, &direct);
+            EXPECT_EQ(direct, pass.tma_store == nullptr &&
+                                  (chunks == 1 || g_nranks < ht_ep::kCombinePushTmaStoreMinTeam))
+                << "tile_cols " << tile_cols << store;
             if (tile_cols < kPushTileElems) {
                 int chunk_int4 = 0;
                 ncclEpGroup_test_getLastCombinePushLaunch(group_, &chunk_int4, nullptr, nullptr, nullptr);
-                EXPECT_EQ(chunk_int4, static_cast<int>(tile_cols * sizeof(nv_bfloat16) / 16)) << "narrow chunk";
+                EXPECT_EQ(chunk_int4, static_cast<int>(tile_cols * sizeof(nv_bfloat16) / 16))
+                    << "narrow chunk" << store;
             }
             uint32_t words[4] = {};
             NCCL_ASSERT(ncclEpGroup_test_getCombinePushDone(group_, words));
-            EXPECT_EQ(words[1], words[0]) << "tile_cols " << tile_cols;
-            EXPECT_EQ(words[3], words[2]) << "tile_cols " << tile_cols;
+            EXPECT_EQ(words[1], words[0]) << "tile_cols " << tile_cols << store;
+            EXPECT_EQ(words[3], words[2]) << "tile_cols " << tile_cols << store;
             // Only a row of several chunks splits, and only when the env opts in.
             const bool splits = chunks > 1 && push_last_chunk_sms_set();
-            EXPECT_EQ(words[2] != before[2], splits) << "split, tile_cols " << tile_cols;
+            EXPECT_EQ(words[2] != before[2], splits) << "split, tile_cols " << tile_cols << store;
             if (c_.sizing != Sizing::Fixed || backward) {
                 continue;
             }
