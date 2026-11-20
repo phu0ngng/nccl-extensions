@@ -411,9 +411,16 @@ TEST(CombinePushLaunchShape, DirectStoreHasNoChunkBuffer) {
     const int chunk = ht_ep::combine_push_chunk_size(kHiddenInt4, 200);
     const int chunk_bytes = ht_ep::combine_push_buf_int4(kHiddenInt4, chunk) * 16;
     ASSERT_EQ(chunk_bytes, 4096);
-    EXPECT_TRUE(ht_ep::combine_push_direct_store(kTeam - 1, kHiddenInt4, chunk));
-    EXPECT_FALSE(ht_ep::combine_push_direct_store(kTeam - 1, kHiddenInt4, 0));  // single chunk
-    EXPECT_FALSE(ht_ep::combine_push_direct_store(kTeam, kHiddenInt4, chunk));
+    EXPECT_TRUE(ht_ep::combine_push_direct_store(kTeam - 1, kHiddenInt4, chunk, false));
+    EXPECT_FALSE(ht_ep::combine_push_direct_store(kTeam - 1, kHiddenInt4, 0, false));  // single chunk
+    EXPECT_FALSE(ht_ep::combine_push_direct_store(kTeam, kHiddenInt4, chunk, false));
+    // A signaled push stores every row directly in every team.
+    EXPECT_TRUE(ht_ep::combine_push_direct_store(kTeam - 1, kHiddenInt4, 0, true));
+    EXPECT_TRUE(ht_ep::combine_push_direct_store(kTeam, kHiddenInt4, 0, true));
+    EXPECT_TRUE(ht_ep::combine_push_direct_store(kTeam - 1, kHiddenInt4, chunk, true));
+    EXPECT_TRUE(ht_ep::combine_push_direct_store(kTeam, kHiddenInt4, chunk, true));
+    EXPECT_TRUE(ht_ep::combine_push_direct_store(72, kHiddenInt4, chunk, true));
+    EXPECT_FALSE(ht_ep::combine_push_direct_store(72, kHiddenInt4, chunk, false));
 
     const int tight_cap = ht_ep::combine_push_meta_reserve_bytes(32) + chunk_bytes / 2;  // half a chunk
     struct Case {
