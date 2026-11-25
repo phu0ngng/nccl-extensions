@@ -5,8 +5,11 @@ pairs it with two-sided LSA combine. It supports staged output and direct payloa
 into a registered output window. General-kernel CFT zero copy will be enabled in a
 follow-up MR; the existing general staged CFT and STORE zero-copy paths are preserved.
 
-Set `NCCL_EP_LL_CFT=1` for CFT. The LSA path requires an unquantized rank-major
-handle, a supported full hidden tile and one NVLink/LSA team. Small sources use
+Set `NCCL_EP_LL_CFT=1` for CFT. The LSA path requires a rank-major handle with
+an unquantized BF16/FP16 payload or forwarded scales (`QUANT_FWD`, token and
+scale rows of a multiple of 16 bytes; see Forwarded scales), a supported full
+hidden tile and one
+NVLink/LSA team. Small sources use
 counted completion; large sources use ordinary writes followed by late count
 publication. The choice is per source, so one dispatch may contain both modes.
 
@@ -27,6 +30,38 @@ executes a Fabric-to-Generic acquire before reading. Larger sources use ordinary
 puts, drain all completion reports, and publish counts after the final CTA
 census. The receiver acquires that late count and performs the same proxy
 acquire; it leaves the cumulative counted-byte target unchanged.
+
+## Forwarded scales
+
+Caller-quantized tokens (`NCCL_EP_DISP_QUANT_FWD`) travel with their scale
+rows. As on the STORE path, both rows are opaque bytes: the token row is the
+recipe's `token_payload_bytes` of the caller's physical tensor width (a packed
+FP4 row is already halved; its BF16 byte view gives the same bytes) and the
+scale row is the call's `scales_per_token` times the scale element size. The
+kernel is specialized on the scale row size (JIT template argument); the only
+requirement is that each row is a nonzero multiple of 16 bytes, which TMA and
+fabric puts need. Examples: DeepSeek V3 (FP8, 56 FP32 scales = 224 B), MXFP8
+(224 uint8 scales), NVFP4 (one uint8 scale per 16 values).
+
+The stage tile holds the token row followed by the scale row, and every
+message carries both:
+
+- **Staged output:** the message is `[header | token row | scale row]`; the
+  receiver copies both rows to the token and scale outputs.
+- **Zero-copy output:** the scale output is bound as a second plane of the
+  endpoint, next to the token output. A remote destination gets one put per
+  plane; the self copy is a TMA store per plane. Both outputs must be separate
+  window-backed allocations and keep their pointer, shape and datatype for the
+  lifetime of the group, like the token output (`docs/documentation/zero_copy.md`).
+
+Counted sources count the scale bytes as part of each message, so the
+receiver's byte target is `tokens * (header + token row + scale row)`.
+Forwarded scales use CFT only through the LSA kernel; any other forwarded
+dispatch (`NCCL_EP_LL_CFT_LSA=0`, partial tiles, expert-major, RDMA) keeps the
+STORE path. The general CFT kernel does not wipe the next signal bank, and the
+LSA combine that may follow relies on that wipe; for unquantized tokens the
+two always agree, but a forwarded FP8 row can fall back from the LSA dispatch
+tile while its BF16 combine still qualifies.
 
 ### Staging measurements
 
@@ -356,7 +391,7 @@ The predeclared exclusion rule is a primary value above five times its cell/arm 
 
 ## Restrictions
 
-- CFT LSA requires unquantized rank-major BF16/FP16, a full supported hidden tile and one LSA team. Explicit CFT zero copy rejects general-kernel selection, including `NCCL_EP_LL_CFT_LSA=0` and forced general dispatch (`NCCL_EP_DISPATCH_LSA=universal`).
+- CFT LSA requires rank-major unquantized BF16/FP16 or forwarded scales with 16-byte-multiple token and scale rows, a full supported hidden tile and one LSA team. Explicit CFT zero copy rejects general-kernel selection, including `NCCL_EP_LL_CFT_LSA=0` and forced general dispatch (`NCCL_EP_DISPATCH_LSA=universal`).
 - CFT LSA supports two-sided combine only. Forcing `NCCL_EP_COMBINE_LSA=1sided` for this path is rejected.
 - Bind zero-copy output eagerly before graph capture. The registered window/allocation must outlive the group; later calls must reuse its pointer, shape and datatype.
 - Mixed expert-major/rank-major CFT groups require `NCCL_EP_LL_CFT_LSA=0`; CFT zero copy is unavailable there. CFT-owner review of completion ordering remains requested.
