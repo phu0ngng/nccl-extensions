@@ -9,9 +9,15 @@ Set `NCCL_EP_LL_CFT=1` for CFT. The LSA path requires a rank-major handle with
 an unquantized BF16/FP16 payload or forwarded scales (`QUANT_FWD`, token and
 scale rows of a multiple of 16 bytes; see Forwarded scales), a supported full
 hidden tile and one
-NVLink/LSA team. Small sources use
-counted completion; large sources use ordinary writes followed by late count
-publication. The choice is per source, so one dispatch may contain both modes.
+NVLink/LSA team of up to 512 ranks. Every source uses ordinary writes followed
+by late count publication.
+
+MR !465 refactored this kernel: the launch geometry is compile-time, one team
+may have up to 512 ranks, work is sized by the call, and the counted send mode
+is removed. The text below describes the kernel after that change; the
+[Kernel refactor](#kernel-refactor-mr-465) section records what changed. The
+measurement tables and the validation sections were taken on the kernel before
+it and are kept as the record of MR298.
 
 ## Staging
 
@@ -23,13 +29,10 @@ and routing metadata to the output. `zero_copy=AUTO` and `OFF` retain this path.
 source shared tile -> CFT [header | payload] -> internal buffer -> output row
 ```
 
-`NCCL_EP_LL_CFT_COUNTED_MAX_TOKENS` defaults to 128. Sources at or below the
-threshold publish token counts early and use counted puts. The receiver waits
-for the previous cumulative byte target plus `tokens * (header + payload)` and
-executes a Fabric-to-Generic acquire before reading. Larger sources use ordinary
-puts, drain all completion reports, and publish counts after the final CTA
-census. The receiver acquires that late count and performs the same proxy
-acquire; it leaves the cumulative counted-byte target unchanged.
+Sources use ordinary puts, drain all completion reports, and publish counts
+after the final CTA census. The receiver acquires that late count and executes
+a Fabric-to-Generic acquire before reading. This kernel no longer reads
+`NCCL_EP_LL_CFT_COUNTED_MAX_TOKENS`.
 
 ## Forwarded scales
 
@@ -54,8 +57,6 @@ message carries both:
   window-backed allocations and keep their pointer, shape and datatype for the
   lifetime of the group, like the token output (`docs/documentation/zero_copy.md`).
 
-Counted sources count the scale bytes as part of each message, so the
-receiver's byte target is `tokens * (header + token row + scale row)`.
 Forwarded scales use CFT only through the LSA kernel; any other forwarded
 dispatch (`NCCL_EP_LL_CFT_LSA=0`, partial tiles, expert-major, RDMA) keeps the
 STORE path. The general CFT kernel does not wipe the next signal bank, and the
@@ -132,12 +133,10 @@ source shared tile -> CFT payload put -> registered output row
 routing metadata   -> CFT header batch -> internal dense headers
 ```
 
-Counted sources count both payload and header bytes. For uncounted sources,
-helper warps prepare whole headers while warp 0 streams payloads. A CTA join
+Helper warps prepare whole headers while warp 0 streams payloads. A CTA join
 makes those headers visible before warp 0 sends the batch through the existing
 Generic-to-Fabric release. Helpers do not issue Fabric puts or modify payload
-tiles. The final drain and late census cover payload and header completion;
-there is no separate counted marker for ordinary sends.
+tiles. The final drain and late census cover payload and header completion.
 The payload-issuing lane reads the immutable destination list and computes
 reserved slots directly, avoiding per-token shared descriptor writes and
 their warp handoff. TMA tile reuse and completion waits are retained.
@@ -235,7 +234,7 @@ threads, shared-state ownership and the ordering each handoff provides.
 | Initialize | `initDispatchCftLsa` | Entire CTA; carve buffers, initialize sender and clear masks before the CTA barrier. |
 | Send | `dispatchSendPhaseCftLsa` | Entire CTA; schedule sender and helper warps with the existing barriers. |
 | Route and reserve | `preprocessRoutingCftLsa`, `lsaCftReserve` | Helper warps deduplicate routes and clear sentinels; barrier A hands off to warp 0's range reservations. |
-| Headers and payloads | `prepareTokenHeadersCftLsa`, `lsaCftPrepareHeaders`, `streamPayloadsCftLsa`, `lsaCftSendToken` | Uncounted zero-copy header helpers overlap warp 0's payload stream; their join precedes header puts. |
+| Headers and payloads | `prepareTokenHeadersCftLsa`, `lsaCftPrepareHeaders`, `streamPayloadsCftLsa`, `lsaCftSendToken` | Zero-copy header helpers overlap warp 0's payload stream; their join precedes header puts. |
 | Complete and publish | `cftDrainSender`, `lsaCftFinishAndPublish` | `dispatchSendPhaseCftLsa` schedules lane-zero completion and barrier B before self counts and the final source-wide census. |
 | Receive readiness | `awaitSourceReadyCftLsa`, `syncAndRecvCountsCftLsa` | Each active group's first lane polls its source; the CTA-wide fallback also includes inactive groups. |
 | Record output | `recordRecvTokensCftLsa` | Complete active warps record disjoint slots after readiness. |
@@ -248,27 +247,27 @@ Split SEND saves its pending epoch, and split RECV advances it through
 helper. Both parity banks and next-bank clearing retain the same lifecycle.
 
 `LlDispatchAlgo::kCftRmLsa` has its own generated include, runtime family and disk
-variant name. Counted mode, zero-copy mode, warp count and mask specialization
-remain in its cache identity. Selection overrides, launch geometry, shared-memory
-sizing, general fallback, zero-copy rejection and dispatch/combine pairing are
-unchanged.
+variant name. Zero-copy mode, the mask width and the launch geometry (warps,
+warps per group, ranks, local experts per rank, phases and the receive ID
+numbering) are template parameters of the variant and part of its cache
+identity. Selection overrides, general fallback, zero-copy rejection and
+dispatch/combine pairing are unchanged.
 
 ## Completion protocol and launch policy
 
 Helpers prepare destinations and clear sentinel rows; CTA 0 also clears the
 next count bank. These operations precede reservation/count publication. A
 receive group must acquire its own rank's sentinel-clear mark before writing
-remote metadata. Counted sources publish through an early reservation census;
-uncounted sources publish through the final census after every CTA drains its
-puts and executes a Fabric-to-Generic release. Self TMA completion and its
+remote metadata. Sources publish through the final census after every CTA
+drains its puts and executes a Fabric-to-Generic release. Self TMA completion and its
 async-proxy fence remain before the final CTA join. The elected publisher
 acquires the census before publishing and resetting local slot/census state.
 The receiver's proxy acquire remains before its receive-group barrier and reads.
 
-The count word contains a counted-mode bit, an arrival count and the token
-count. Remote arrival completion is 1; self completion is twice the source CTA
-count. Host bounds prevent packed-field overflow. Receivers decode each source
-independently, including zero-token sources and counted/uncounted transitions.
+The count word contains an arrival count and the token count. Remote arrival
+completion is 1; self completion is twice the source CTA count. Host bounds
+prevent packed-field overflow. Receivers decode each source independently,
+including zero-token sources.
 The existing split dispatch, parity and next-bank clear lifecycle is retained.
 The completion-report-to-remote-visibility ordering still requires CFT-owner
 review; shared-memory reduction alone is not a correctness argument.
@@ -282,15 +281,116 @@ LSA kernels clear the next bank, while general CFT consumers clear used entries.
 CFT receive warps are selected from configured capacity and local experts,
 rounded up to a power of two with a minimum of two and the existing group
 ceiling. Current local token count does not reduce the receive capacity. The
-original expert-dependent CTA grid, group ownership and one-CTA launch bound
-remain unchanged. STORE keeps its default 32 warps. Matched CTA grids do not
+expert-dependent CTA grid and group ownership are unchanged below 4096 tokens;
+a dispatch of 4096 tokens or more launches on the full dispatch SM budget (see
+[Launch](#launch)). STORE keeps its default 32 warps. Matched CTA grids do not
 assert identical achieved occupancy or performance during model computation.
 
-A one-word token mask is selected only for SM107/212 physical SMs,
-full 212-SM budget, EP4/E384/H7168/K6 BF16/int64, capacity 2048..8192, and the
-original G2/B192/W32 geometry. At most 43 tokens belong to a CTA there. Its
-runtime/disk identity and pre-cache bounds distinguish it from the eight-word
-fallback. It is CFT-only and changes neither the grid nor completion ordering.
+The token mask is 1, 2, 4 or 8 64-bit words, the smallest that covers the
+tokens of the call that belong to a CTA (see
+[Work is sized by the call](#work-is-sized-by-the-call)). Its width is part of
+the runtime and disk identity. It changes neither the grid nor completion
+ordering.
+
+## Kernel refactor (MR !465)
+
+MR !465 changes the kernel for one LSA team (`LlDispatchAlgo::kCftRmLsa`). The
+protocol and the buffer layout are those described above.
+
+### Launch geometry is compile-time
+
+The number of warps, the warps per group, the rank count, the local experts per
+rank, the phases (send, receive or both) and the receive ID numbering are
+template parameters of the JIT variant instead of fields read from the argument
+struct. They are part of the variant's key and name.
+
+### One LSA team of up to 512 ranks
+
+The per-destination routing state (`LsaCftSmem`: one token mask per destination
+plus three counters) is static shared memory sized by the rank template, not by
+a fixed 72-rank array. `kLlLsaCftMaxRanks = 512` bounds admission. The LSA
+combine's active-rank mask covers the same 512 ranks; above that, automatic
+combine selection uses the general kernel.
+
+The host reserves the kernel's whole static footprint and the JIT launch checks
+it against the loaded kernel (`ll_lsa_cft_static_smem_bytes`): routing state
+plus 40 B of fixed state, padded to the 128 B alignment of the dynamic array.
+
+| Ranks | Mask words | Static shared memory |
+|---|---|---|
+| 8 | 1 | 256 B |
+| 8 | 2 | 384 B |
+| 8 | 4 | 512 B |
+| 8 | 8 | 768 B |
+| 16 | 8 | 1,280 B |
+| 128 | 1 | 2,688 B |
+| 512 | 1 | 10,368 B |
+| 512 | 2 | 14,464 B |
+| 512 | 4 | 22,656 B |
+| 512 | 8 | 39,040 B |
+
+Run-time validation of MR !465 covers 8 and 16 ranks. The 128- and 512-rank
+variants are compiled (`tests/test_cft_dispatch_instantiations.cu`), not run.
+
+### Work is sized by the call
+
+- The token mask is 1, 2, 4 or 8 64-bit words: the smallest that covers the
+  tokens of the call that belong to a CTA (64, 128, 256 or 512). Before, the
+  kernel used eight words and enabled one word for one hard-coded shape.
+- The per-CTA routing workspace follows the token count of the call, not the
+  group capacity.
+
+Consequence: the limits of 512 tokens per CTA and of shared memory per CTA are
+checked against the token count of the call. A group whose capacity exceeds
+what one call can send is accepted, and a call above the limit fails with
+`ncclInvalidArgument` on the rank that makes it. Ranks are expected to pass
+tensors of the same row count, so the check trips on all of them together. An
+explicit per-handle bound that all ranks agree on is the planned follow-up.
+
+### Ordinary puts only
+
+Every source issues ordinary puts and publishes its counts after its sends
+complete. The counted mode of the LSA kernel is removed: the sender option, its
+JIT specialization, the receiver branch that decoded it and the counted-mode
+bit of the count word. Before, small sources used counted completion and one
+dispatch could mix counted and ordinary sources.
+
+`NCCL_EP_LL_CFT_COUNTED_MAX_TOKENS` is no longer read. Before, it defaulted to
+128 and selected counted sends for sources up to that size in this kernel; the
+general CFT kernel never read it and always counts its puts.
+
+### Launch
+
+The kernel coordinates its CTAs with release/acquire atomics and a last-CTA
+election, and its self receiver waits for every CTA of the grid. The launch
+stays cooperative, so the whole grid is resident together, and it is refused
+when the grid cannot be resident. The kernel has no distributed shared-memory
+traffic, so the launch is no longer clustered. Measured on 8 ranks, a
+cooperative launch costs no kernel time against an ordinary one: within
+0.15 us at 1 to 256 tokens and equal at 4096.
+
+A dispatch of 4096 tokens or more, forwarded or unquantized, launches on the
+full dispatch SM budget instead of the expert-derived grid. Measured on 8 ranks
+(two GB200 nodes of one rack), dispatch kernel time, median of 3, at 4096 and
+8192 tokens with zero-copy and staged output: 0.3 to 1.5 % faster for forwarded
+FP8, MXFP8 and 16K NVFP4 (152 against 128 CTAs), and 0.4 to 1.4 % faster for
+unquantized BF16 at hidden sizes 7168 and 16384 (4.8 % in one of eight cells).
+It was not measured with other work overlapping the dispatch.
+
+### Smaller changes
+
+- Staged output: the self token (and its scale row) is stored directly in its
+  final row.
+- Zero-copy groups allocate only the header area of the CFT receive buffer; the
+  payload goes to the caller's output.
+- A nonzero group top-k sizes the header area of every source. All ranks must
+  resolve the same bound; group creation compares it.
+- LL groups allocate only the counter region of the workspace.
+- LL argument checks in `ncclEpCreateHandle`, `ncclEpUpdateHandle`,
+  `ncclEpDispatch` and `ncclEpCombine` return an error instead of asserting. A
+  failed `ncclEpInitHandle` or `ncclEpCreateHandle` sets the handle to null.
+- The combine row-width checks count bytes (a row must be a multiple of 16
+  bytes), not elements.
 
 ## Rebase validation
 
@@ -391,7 +491,7 @@ The predeclared exclusion rule is a primary value above five times its cell/arm 
 
 ## Restrictions
 
-- CFT LSA requires rank-major unquantized BF16/FP16 or forwarded scales with 16-byte-multiple token and scale rows, a full supported hidden tile and one LSA team. Explicit CFT zero copy rejects general-kernel selection, including `NCCL_EP_LL_CFT_LSA=0` and forced general dispatch (`NCCL_EP_DISPATCH_LSA=universal`).
+- CFT LSA requires rank-major unquantized BF16/FP16 or forwarded scales with 16-byte-multiple token and scale rows, a full supported hidden tile and one LSA team of at most 512 ranks. Explicit CFT zero copy rejects general-kernel selection, including `NCCL_EP_LL_CFT_LSA=0` and forced general dispatch (`NCCL_EP_DISPATCH_LSA=universal`).
 - CFT LSA supports two-sided combine only. Forcing `NCCL_EP_COMBINE_LSA=1sided` for this path is rejected.
 - Bind zero-copy output eagerly before graph capture. The registered window/allocation must outlive the group; later calls must reuse its pointer, shape and datatype.
 - Mixed expert-major/rank-major CFT groups require `NCCL_EP_LL_CFT_LSA=0`; CFT zero copy is unavailable there. CFT-owner review of completion ordering remains requested.
