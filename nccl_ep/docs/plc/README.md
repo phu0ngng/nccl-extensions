@@ -27,6 +27,7 @@ exclusion without an explicit review.
 - [Low-latency dispatch over CFT](ll-cft-dispatch/README.md) — single-warp counted-fabric-write payload path (`NCCL_EP_LL_CFT`); see [CFT API design](#cft-api-design) for the comparison with NCCL.
 - [302: Low-latency 1-sided combine with automatic kernel selection](302-ll-combine-1sided/README.md) — dispatch-push/combine-pull protocol, and dispatch-side on-device auto-mode pick with static/dynamic disqualification.
 - [MR298: LL CFT dispatch on the LSA rank-major kernel](298-ll-cft-lsa-dispatch/README.md) — staged and zero-copy LSA dispatch with ordinary completion and LSA combine; includes the MR !465 refactor (compile-time launch geometry, one LSA team of up to 512 ranks, work sized by the call).
+- [LL CFT dispatch: forwarded FP8 and the compact counted kernel](ll-cft-compact-dispatch/README.md) — forwarded-scale wires on the LSA-CFT kernel and a one-CTA-per-token counted kernel for small batches (`NCCL_EP_LL_CFT_COUNTED_MAX_TOKENS`, default 64).
 - [Counting-warp scan of the top-k table (CFT path)](ll-count-scan/README.md) — pipelined, branch-free per-destination token counting, selected only under `NCCL_EP_LL_CFT`; the store path keeps its scan.
 - [MR401: Low-latency Lamport combine](401-ll-combine-lamport/README.md) — opt-in `NCCL_EP_COMBINE_LSA=lamport`: sentinel-poisoned landing region polled by the receiver, own round counter, per-peer round words, poison restored by `ncclEpMaskClean` and at handle growth.
 
