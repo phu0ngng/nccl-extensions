@@ -30,6 +30,7 @@ exclusion without an explicit review.
 - [LL CFT dispatch: forwarded FP8 and the compact counted kernel](ll-cft-compact-dispatch/README.md) — forwarded-scale wires on the LSA-CFT kernel and a one-CTA-per-token counted kernel for small batches (`NCCL_EP_LL_CFT_COUNTED_MAX_TOKENS`, default 64).
 - [Counting-warp scan of the top-k table (CFT path)](ll-count-scan/README.md) — pipelined, branch-free per-destination token counting, selected only under `NCCL_EP_LL_CFT`; the store path keeps its scan.
 - [MR401: Low-latency Lamport combine](401-ll-combine-lamport/README.md) — opt-in `NCCL_EP_COMBINE_LSA=lamport`: sentinel-poisoned landing region polled by the receiver, own round counter, per-peer round words, poison restored by `ncclEpMaskClean` and at handle growth.
+- [MR417: Lamport combine small CTAs and balanced send](417-ll-combine-lamport-small-cta/README.md) — small-CTA launch sized from the combine SM budget, destination-rank and 2 KB chunk split of the send; per-CTA timestamps and Nsight Compute data show where the time goes; follow-up to MR401.
 
 ## CFT API design
 
