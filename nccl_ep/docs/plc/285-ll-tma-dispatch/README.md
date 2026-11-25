@@ -144,6 +144,11 @@ count); `dispatch_tma_smem::kStaticSmemBytes` is reserved out of that budget
 first, to cover `syncAndSendCounts`'s static `__shared__ bool shIsLastCta`
 (which isn't part of the dynamic allocation `choose_config` sizes), the same
 split `call_combine` already applies via `combine_smem::kLsaStaticSmemBytes`.
+The reservation is the padded footprint (1024 bytes), not the 1-byte flag: the
+dynamic array is `__align__(1024)`, so the driver reports 1024 static bytes.
+The variant sets `expected_static_smem_bytes` so the loaded cubin is checked
+against this model. (Fixed in place after the RTX 6000D 101376-byte limit
+selected 7 stages and failed `cuFuncSetAttribute`.)
 Row-byte sizing for `choose_config`'s input goes through
 `token_row_bytes(dtype, hidden)` (`device_primitives.cuh`), not a plain
 `hidden * bytes_per_element` multiply, so it stays correct if a packed
