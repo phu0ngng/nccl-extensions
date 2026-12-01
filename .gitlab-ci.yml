@@ -99,9 +99,11 @@ check:ci-unit:
         - python/setup.py
         - python/nccl/_extensions/_runtime.py
         - python/ci/**/*
+        - nccl_ep/ci/**/*
   script:
     - apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev binutils
     - python3 -m pip install 'setuptools>=77.0.3'
+    - python3 -m unittest discover -s nccl_ep/ci/metrics -p 'test_*.py'
     - python3 -m unittest discover -s .gitlab/ci/tests -v
     - python3 -m unittest discover -s python/build_assets/tests -v
 

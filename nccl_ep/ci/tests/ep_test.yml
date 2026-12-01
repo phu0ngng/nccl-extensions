@@ -1,11 +1,11 @@
+test_type: ep_test
+owners: subhadeepb
+
 defaults:
   timeout: 1800
-  owners: subhadeepb
   min_gpus: 4
   np: NGPUS
   labels: [nccl_ep, integration]
-
-test_type: ep_test
 
 env:
   NCCL_GIN_TYPE: "3"
@@ -25,7 +25,7 @@ tests:
   - name: ep_test_high_throughput
     binary: nccl_ep/ep_test
     args: -a ht -L fl -t 4096 -d 7168
-    matrix:
+    cases:
       - name_suffix: flat
       - name_suffix: expert_major
         args: -a ht -L em -t 4096 -d 7168

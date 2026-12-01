@@ -1,11 +1,11 @@
+test_type: af_test
+owners: kwen
+
 defaults:
   timeout: 1800
-  owners: kwen
   min_gpus: 4
   np: NGPUS
   labels: [nccl_ep, integration, afd, low_latency]
-
-test_type: af_test
 
 env:
   NCCL_EP_HOME: "${NCCL_HOME}"
@@ -21,7 +21,7 @@ tests:
   - name: af_test_universal
     binary: nccl_ep/af_test
     args: -d 2048 -t 32 -i 2
-    matrix:
+    cases:
       - name_suffix: staged
       - name_suffix: zero_copy_auto
         args: -d 2048 -t 32 -i 2 -z

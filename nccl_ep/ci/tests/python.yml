@@ -1,12 +1,14 @@
-# Complete ep_test.py sanity matrix.
+test_type: ep_test
+owners: lschneider
+
+test_type_config: ../test-types.yml
+
+# Complete ep_test.py sanity cases.
 defaults:
   timeout: 300
-  owners: lschneider
   min_gpus: 4
   np: NGPUS
   labels: [nccl_ep, integration, python]
-
-test_type: ep_test
 
 env:
   NCCL_EP_JIT_SOURCE_DIR: "${NCCL_HOME}/include/nccl_ep"

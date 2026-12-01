@@ -1,0 +1,37 @@
+=== NCCL EP Performance Benchmark ===
+Configuration:
+  Algorithm:       HIGH_THROUGHPUT
+  Layout:          flat
+  Ranks:           16
+  Tokens:          4096
+  Hidden:          7168
+  Top-k:           8
+  Experts:         256 (local: 16)
+  Warmup iters:    10
+  Benchmark iters: 50
+  Dispatch recipe: none
+  Dispatch dtype:  bf16
+  CUPTI:           enabled (kernel-level GPU timing available)
+
+=== Summary (High Throughput recipe none, across 16 ranks) ===
+--- BW based on total time ---
+Dispatch:    total=82.25 us (min=80.10, max=85.20)
+             recv: total_bw=210.10  nvl_bw=150.20  scale_out_bw=59.90 GB/s
+             send: total_bw=220.10  nvl_bw=155.20  scale_out_bw=64.90 GB/s
+Combine:     total=71.00 us (min=69.00, max=74.00)
+             send: total_bw=230.00  nvl_bw=160.00  scale_out_bw=70.00 GB/s
+             recv: total_bw=240.00  nvl_bw=170.00  scale_out_bw=70.00 GB/s
+Total (D+C): avg=153.25 us, min=150.00 us, max=158.00 us
+--- BW based on kernel time ---
+Dispatch:    kernel=75.00 us
+DispatchEpilogue: kernel=4.00 us
+Combine:     kernel=65.00 us
+CombinePrologue: kernel=3.00 us
+CombineEpilogue: kernel=2.00 us
+UnfusedSync: head=1.00 us  tail=1.50 us  (per launch)
+Total (D+C): kernel=145.00 us
+Effective bus payload bytes, dispatch leg (tokens + configured quantization + one fp32 routing weight per top-k pick where this leg carries them, per-rank avg): total_send=30.00 MB (100 tokens), nvl_send=20.00 MB (70 tokens), scale_out_send=10.00 MB (30 tokens), total_recv=32.00 MB (105 tokens), nvl_recv=20.00 MB (70 tokens), scale_out_recv=12.00 MB (35 tokens)
+--- UpdateHandle timing ---
+Update:      kernel=7.00 us
+Update:      scan_flat=2.00 us
+Global validation: Dispatch=PASSED, Combine=PASSED

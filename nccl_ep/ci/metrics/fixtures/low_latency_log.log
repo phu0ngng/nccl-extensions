@@ -1,0 +1,46 @@
+scheduler preamble
+=== NCCL EP Performance Benchmark ===
+Configuration:
+  Algorithm:       LOW_LATENCY
+  Layout:          expert-major
+  Ranks:           8
+  Max num SMs:     auto
+  Tokens:          128
+  Hidden:          7168
+  Top-k:           8
+  Experts:         256 (local: 32)
+  Warmup iters:    10
+  Benchmark iters: 50
+  Dispatch recipe: none
+  Dispatch dtype:  bf16
+  Profile mode:    disabled
+  Validate mode:   enabled
+  Dynamic tokens:  disabled
+  CUPTI:           enabled (kernel-level GPU timing available)
+  Use zero-copy: disabled
+
+=== Summary (Low Latency, across 8 ranks) ===
+--- Host-observed performance ---
+Dispatch:  avg=61.41 us, min=56.90 us, max=105.70 us
+          bus bandwidth (excl. protocol headers): avg=156.85 GB/s, min=150.99 GB/s (rank 3), max=159.77 GB/s (rank 0)
+          algorithm bandwidth: avg=156.85 GB/s, min=150.99 GB/s, max=159.77 GB/s
+Combine:   avg=79.13 us, min=72.13 us, max=87.71 us
+          bus bandwidth (excl. protocol headers): avg=183.85 GB/s, min=178.15 GB/s (rank 3), max=191.24 GB/s (rank 4)
+Total (D+C):      avg=149.15 us, min=138.69 us, max=192.00 us
+
+--- Kernel-only performance ---
+Dispatch:    avg=53.37 us, min=52.13 us, max=54.81 us
+          bus bandwidth (excl. protocol headers): avg=180.54 GB/s, min=172.10 GB/s, max=187.25 GB/s
+Combine: avg=65.00 us, min=64.00 us, max=66.00 us
+Mean payload/rank: dispatch=9.63 MB (671.8 messages), combine=14.54 MB (1014.1 messages), valid selections=1014.1
+
+=== Setup Timing (across 8 ranks) ===
+ncclEpCreateGroup:   avg=1534.55 ms, min=1534.49 ms, max=1534.64 ms
+Handle creation:     avg=398.12 ms, min=398.09 ms, max=398.15 ms
+=== GPU Memory (rank 0) ===
+Total device memory: 81920.00 MB
+Used pre-create: 1000.00 MB
+Used post-combine: 3390.00 MB
+EP-induced delta:    +2390.00 MB
+=== Data Validation ===
+Global validation: Dispatch=PASSED, Combine=PASSED

@@ -86,7 +86,7 @@ workflow:
       done
       NVSUBMIT_VENV="${INSTALL_ROOT}/nvsubmit-venv"
       python3 -m venv "${NVSUBMIT_VENV}"
-      "${NVSUBMIT_VENV}/bin/pip" install nvsubmit==0.3.7 \
+      "${NVSUBMIT_VENV}/bin/pip" install nvsubmit==0.5.0 \
         --index-url https://gitlab-master.nvidia.com/api/v4/projects/231609/packages/pypi/simple
       # Downstream jobs consume the setup producer's path through dotenv.
       printf 'NCCL_HOME=%s\nNCCL_EP_HOME=%s\nNCCL_EP_BUILDDIR=%s\nNCCL_EP_INSTALL_ROOT=%s\nNVSUBMIT_VENV=%s\n' \
@@ -143,6 +143,8 @@ setup:pre-tyche:
   timeout: 2h
   before_script:
     - test -x "${NVSUBMIT_VENV:?setup did not publish a venv}/bin/nvsubmit"
+    # Registry support is required; updating the package pin is a separate step.
+    - '"${NVSUBMIT_VENV}/bin/python" -c "from nvsubmit.metrics import TestType, load_test_types"'
     - mkdir -p "${NVSUBMIT_LOG_DIR}"
   script:
     - >-
@@ -151,6 +153,34 @@ setup:pre-tyche:
       --log-dir "${NVSUBMIT_LOG_DIR}"
       --failed-testsuite failed-testsuite.yml
       --junit-xml junit_results.xml
+  after_script:
+    - |
+      if [[ "${CI_JOB_STATUS}" == "failed" ]]; then
+        printf '\nnvsubmit job failed.\n'
+        if [[ -f "${CI_PROJECT_DIR}/failed-testsuite.yml" ]]; then
+          REPRO_DIR="${NCCL_EP_INSTALL_ROOT}/reproduce/${CI_JOB_ID}"
+          mkdir -p "${REPRO_DIR}"
+          cp -a "${CI_PROJECT_DIR}/." "${REPRO_DIR}/"
+          # The generated suite stores an absolute registry path in the checkout.
+          "${NVSUBMIT_VENV}/bin/python" -c 'import pathlib, sys, yaml; suite = yaml.safe_load(pathlib.Path(sys.argv[1]).read_text()); suite["test_type_config"] = "nccl_ep/ci/test-types.yml"; pathlib.Path(sys.argv[2]).write_text(yaml.safe_dump(suite, sort_keys=False))' \
+            "${CI_PROJECT_DIR}/failed-testsuite.yml" "${REPRO_DIR}/failed-testsuite.yml"
+          printf 'Run this command in Bash on the same cluster to rerun the failed tests:\n'
+          printf 'cd %q && source %q && export CI_PROJECT_DIR=%q NCCL_HOME=%q && ' \
+            "${REPRO_DIR}" "${NVSUBMIT_VENV}/bin/activate" "${REPRO_DIR}" "${NCCL_HOME}"
+          if [[ -f "${NCCL_EP_INSTALL_ROOT}/python-${CI_JOB_ID}/test-env.sh" ]]; then
+            printf 'source %q && ' "${NCCL_EP_INSTALL_ROOT}/python-${CI_JOB_ID}/test-env.sh"
+          fi
+          printf 'nvsubmit --verbose --testsuite %q --cluster-config %q --nccl-home %q --log-dir %q' \
+            "${REPRO_DIR}/failed-testsuite.yml" "${REPRO_DIR}/${NVSUBMIT_CLUSTER_CONFIG}" \
+            "${NCCL_HOME}" "${NVSUBMIT_LOG_DIR}/reproduce"
+          if [[ -n "${NVSUBMIT_PERF_REGRESSION_CONFIG:-}" ]]; then
+            printf ' --perf-regression-config %q' "${REPRO_DIR}/${NVSUBMIT_PERF_REGRESSION_CONFIG}"
+          fi
+          printf '\n'
+        else
+          printf 'No failed-testsuite.yml was produced; check the job log for setup or submission errors.\n'
+        fi
+      fi
   artifacts:
     when: always
     paths:
@@ -196,12 +226,14 @@ unit:pre-tyche:
 .nvsubmit_integration:
   extends: .nvsubmit_test
   stage: integration_test
+  variables:
+    NVSUBMIT_PERF_REGRESSION_CONFIG: "nccl_ep/ci/perf-regression.yml"
   script:
     - >-
       "${NVSUBMIT_VENV}/bin/nvsubmit" --verbose --testsuite nccl_ep/ci/tests/integration.yml
       --cluster-config "${NVSUBMIT_CLUSTER_CONFIG}" --nccl-home "${NCCL_HOME}"
       --log-dir "${NVSUBMIT_LOG_DIR}"
-      --perf-regression-config nccl_ep/ci/perf-regression.yml
+      --perf-regression-config "${NVSUBMIT_PERF_REGRESSION_CONFIG}"
       --perf-regression-pdf performance-regression.pdf
       --failed-testsuite failed-testsuite.yml
       --junit-xml junit_results.xml
@@ -250,8 +282,9 @@ integration:python-eos:
       export MPI_HOME="${EOS_MPI_HOME}"
       export PATH="${MPI_HOME}/bin:${PATH}"
       export LD_LIBRARY_PATH="${CUDA_HOME}/lib:${CUDA_HOME}/lib64:${CUDA_HOME}/extras/CUPTI/lib64:${NCCL_HOME}/lib:${MPI_HOME}/lib:${LD_LIBRARY_PATH:-}"
+      export NCCL_EP_PYTHON_WORK_DIR="${NCCL_EP_INSTALL_ROOT}/python-${CI_JOB_ID}"
       bash python/ci/prepare_ep_test_env.sh
-      source "python/.ci-ep-python-${CI_JOB_ID}/test-env.sh"
+      source "${NCCL_EP_PYTHON_WORK_DIR}/test-env.sh"
 
 integration:pre-nyx:
   extends: .nvsubmit_integration

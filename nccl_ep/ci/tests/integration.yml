@@ -1,3 +1,5 @@
+test_type_config: ../test-types.yml
+
 include:
   - ep_test.yml
   - ep_bench.yml

@@ -1,6 +1,10 @@
 cluster_name: eos
-partition: batch
-account: coreai_libraries_nccl
+scheduler:
+  slurm:
+    partition: batch
+    account: coreai_libraries_nccl
+    backfill:
+      partition: backfill
 ngpus: 8
 cuda_home: /lustre/fsw/coreai_libraries_nccl/toolkits/cuda-12.8.0
 mpi_home: /usr/mpi/gcc/openmpi-4.1.5rc2

@@ -1,6 +1,10 @@
 cluster_name: pre-tyche
-partition: batch
-account: coreai_libraries_nccl
+scheduler:
+  slurm:
+    partition: batch
+    account: coreai_libraries_nccl
+    backfill:
+      partition: backfill
 ngpus: 4
 cuda_home: /lustre/fsw/coreai_libraries_nccl/toolkits/cuda-13.0
 mpi_home: /lustre/fsw/coreai_libraries_nccl/toolkits/openmpi-5.0.6

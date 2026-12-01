@@ -1,0 +1,15 @@
+# Paths are relative to this registry; parser commands run from the checkout root.
+repo_root: ../..
+test_types:
+  unit:
+    description: GoogleTest unit tests for NCCL EP components and algorithm modes.
+  ep_test:
+    description: C++ and Python correctness tests for NCCL EP dispatch and combine.
+  af_test:
+    description: Asynchronous fault detection and recovery correctness tests.
+  ep_bench:
+    description: NCCL EP benchmarks collecting latency, bandwidth, payload, setup, and memory metrics.
+    metrics_parser:
+      command: [python3, nccl_ep/ci/metrics/parse_ep_bench.py]
+      family: ep_bench
+      timeout: 30
