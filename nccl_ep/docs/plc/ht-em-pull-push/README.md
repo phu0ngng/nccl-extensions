@@ -55,8 +55,8 @@ rejected otherwise (`nccl_ep.cc:1931-1955`). `em_pull_enabled()` and
 
 `dispatch_pull` (`ht_ep.cuh:5533`) uses one warp per recv slot per wave. Each
 pull warp keeps exactly one remote row in flight through a per-warp
-`PullTmaStage<kRowBytes>` (`ht_ep.cuh:65`): one 16B-aligned smem row buffer and
-one `mbarrier`. `issue()` starts `cp.async.bulk` from
+`PullTmaStage<kRowBytes>` (`ht_ep.cuh:65`): one smem row buffer padded to 128 B
+and one `mbarrier`. `issue()` starts `cp.async.bulk` from
 `peer_input_ptrs[src_rank]`; the wait is deferred so the warp overlaps the
 remote TMA with control-plane work — ballot-compacting
 `flat2em_slot_map[slot,*]` and pulling the sparse `topk_weights` at
@@ -577,7 +577,13 @@ pass delivered.
   smem cap; only a hidden size whose single staged warp exceeds the cap is
   unsupported and `ncclEpDispatch` fails cleanly (`nccl_ep.cc:4379-4400`).
   No graceful fallback to the local-permute (`kLocalPermute`) path yet — the
-  caller must disable `NCCL_EP_HT_PULL_PUSH`.
+  caller must disable `NCCL_EP_HT_PULL_PUSH`. A staged warp takes
+  `align(row, 128) + 8` bytes (`pull_stage_bytes`) and the dispatch static smem
+  ends on a 128 B boundary, which trades the widest row one warp can stage for
+  aligned bulk copies: at the 232448 B opt-in cap, push combine fits a flat row
+  of 232320 B (112 B less than 16 B-aligned rows), pull dispatch 232192 B flat
+  and 232064 B expert-major (208 B and 224 B less). No model shape is near
+  these limits.
 - **Multi-team.** `num_lsa_teams > 1` on the backlog.
 - **`QUANT_FWD` scale-row registers.** `ScaleInt4PerLane` is JIT-sized to
   the actual row; very large rows should chunk through a register-tile loop
