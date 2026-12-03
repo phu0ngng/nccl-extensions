@@ -470,10 +470,14 @@ run_benchmark_suite() {
         --algorithm high-throughput --layout em --tokens 4096 --hidden 7168 --top-k 8 \
         --experts 256 --validate --ht-flow pull-push --combine-signal --backward
     fi
-    # Pull-push across LSA teams: the nodes' teams with a hostfile, else two teams on one node.
-    local multi_team_env=()
-    [[ -n "${HOSTFILE}" ]] || multi_team_env=(NCCL_LSA_TEAM_SIZE="$((NP / 2))")
-    if [[ -n "${HOSTFILE}" ]] || (( NP >= 4 && NP % 2 == 0 )); then
+    # Pull-push across LSA teams: one team per hostfile host when it lists several, else two teams.
+    local num_teams=2
+    if [[ -n "${HOSTFILE}" ]]; then
+      num_teams="$(awk 'NF && $1 !~ /^#/ {print $1}' "${HOSTFILE}" | sort -u | wc -l)"
+      (( num_teams > 1 )) || num_teams=2
+    fi
+    if (( NP % num_teams == 0 && NP / num_teams >= 2 )); then
+      local multi_team_env=(NCCL_LSA_TEAM_SIZE="$((NP / num_teams))")
       run_case bench-ht-pull-push-multi-team-bf16 "${CASE_TIMEOUT}" env "${multi_team_env[@]}" \
         "${MPI_CMD[@]}" "${EP_BENCH}" --algorithm high-throughput --layout em --tokens 4096 \
         --hidden 7168 --top-k 8 --experts 256 --validate --ht-flow pull-push
