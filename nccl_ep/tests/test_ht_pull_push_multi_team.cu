@@ -8,6 +8,10 @@
  * the forward routing. Skips with fewer than two LSA teams.
  */
 
+#include <algorithm>
+#include <iterator>
+#include <utility>
+
 #include "test_common.h"
 
 // Across LSA teams num_topk must be a multiple of 4 and at most the experts of one team.
@@ -121,9 +125,10 @@ protected:
     // Forward dispatch of round `round` on handle; returns the received token and weight buffers.
     void forward_dispatch(
         ncclEpHandle_t handle, int round, void** recv_tokens, void** recv_weights, int num_tokens);
-    // Errors in the received weights of round `round`: each slot must hold its source token's weight
-    // for a top-k position routed to this rank.
-    int count_weight_errors(ncclEpHandle_t handle, void* recv_tokens, void* recv_weights, int round);
+    // Errors in the received rows of round `round`: the received (token, weight) pairs must equal, with
+    // multiplicity, the top-k positions routed to this rank. Rank 0 sends its first rank0_tokens tokens.
+    int count_weight_errors(
+        ncclEpHandle_t handle, void* recv_tokens, void* recv_weights, int round, int rank0_tokens);
     void check_backward_dispatch_follows_forward_routing();
 
     // Every rank sees the same config, so every rank fails before any device work.
@@ -193,7 +198,7 @@ TEST_F(HtPullPushMultiTeamTest, ForwardDispatchDeliversEachRoundsWeights) {
         void* recv_tokens = nullptr;
         void* recv_weights = nullptr;
         forward_dispatch(handle, round, &recv_tokens, &recv_weights, kNumTokens);
-        EXPECT_EQ(count_weight_errors(handle, recv_tokens, recv_weights, round), 0)
+        EXPECT_EQ(count_weight_errors(handle, recv_tokens, recv_weights, round, kNumTokens), 0)
             << "rank " << g_rank << " round " << round << " received wrong top-k weights";
     }
     NCCL_ASSERT(ncclEpHandleDestroy(handle));
@@ -208,7 +213,7 @@ TEST_F(HtPullPushMultiTeamTest, ForwardDispatchWithTokenlessRank) {
         void* recv_tokens = nullptr;
         void* recv_weights = nullptr;
         forward_dispatch(handle, round, &recv_tokens, &recv_weights, num_tokens);
-        EXPECT_EQ(count_weight_errors(handle, recv_tokens, recv_weights, round), 0)
+        EXPECT_EQ(count_weight_errors(handle, recv_tokens, recv_weights, round, 0), 0)
             << "rank " << g_rank << " round " << round << " received wrong rows or top-k weights";
     }
     NCCL_ASSERT(ncclEpHandleDestroy(handle));
@@ -264,35 +269,42 @@ void HtPullPushMultiTeamTest::forward_dispatch(
 }
 
 int HtPullPushMultiTeamTest::count_weight_errors(
-    ncclEpHandle_t handle, void* recv_tokens, void* recv_weights, int round) {
+    ncclEpHandle_t handle, void* recv_tokens, void* recv_weights, int round, int rank0_tokens) {
+    const int experts_per_rank = kNumExperts / g_nranks;
+    std::vector<std::pair<int, float>> expected;
+    for (int r = 0; r < g_nranks; ++r) {
+        for (int i = 0; i < (r == 0 ? rank0_tokens : kNumTokens); ++i) {
+            for (int k = 0; k < kPullPushTopK; ++k) {
+                if (topk_expert(r, i, k) / experts_per_rank == g_rank) {
+                    const int v = token_value(r, i);
+                    expected.emplace_back(v, topk_weight(round, v, k));
+                }
+            }
+        }
+    }
     unsigned int num_recv = 0;
     EXPECT_EQ(ncclEpHandle_test_getNumRecvTokens(handle, &num_recv), ncclSuccess);
-    EXPECT_GT(num_recv, 0u);
+    EXPECT_EQ(num_recv, expected.size());
     std::vector<nv_bfloat16> h_tokens(num_recv * kHidden);
     std::vector<float> h_weights(num_recv);
     EXPECT_EQ(cudaMemcpy(h_tokens.data(), recv_tokens, h_tokens.size() * sizeof(nv_bfloat16), cudaMemcpyDeviceToHost),
               cudaSuccess);
     EXPECT_EQ(cudaMemcpy(h_weights.data(), recv_weights, h_weights.size() * sizeof(float), cudaMemcpyDeviceToHost),
               cudaSuccess);
-    const int experts_per_rank = kNumExperts / g_nranks;
-    int errors = 0;
+    std::vector<std::pair<int, float>> received;
     for (unsigned int s = 0; s < num_recv; ++s) {
-        const int v = static_cast<int>(__bfloat162float(h_tokens[s * kHidden]));
-        const int src_rank = (v - 1) / kNumTokens;
-        const int src_token = (v - 1) % kNumTokens;
-        bool match = false;
-        for (int k = 0; k < kPullPushTopK && v >= 1 && src_rank < g_nranks; ++k) {
-            match = match || (topk_expert(src_rank, src_token, k) / experts_per_rank == g_rank &&
-                              h_weights[s] == topk_weight(round, v, k));
-        }
-        if (!match) {
-            if (errors < 8) {
-                printf("[Rank %d] round %d slot %u: token %d weight %.1f\n", g_rank, round, s, v, h_weights[s]);
-            }
-            errors++;
-        }
+        received.emplace_back(static_cast<int>(__bfloat162float(h_tokens[s * kHidden])), h_weights[s]);
     }
-    return errors;
+    std::sort(expected.begin(), expected.end());
+    std::sort(received.begin(), received.end());
+    std::vector<std::pair<int, float>> diff;
+    std::set_symmetric_difference(received.begin(), received.end(), expected.begin(), expected.end(),
+                                  std::back_inserter(diff));
+    for (size_t e = 0; e < diff.size() && e < 8; ++e) {
+        printf("[Rank %d] round %d unmatched row: token %d weight %.1f\n", g_rank, round, diff[e].first,
+               diff[e].second);
+    }
+    return static_cast<int>(diff.size());
 }
 
 void HtPullPushMultiTeamTest::check_backward_dispatch_follows_forward_routing() {
@@ -303,7 +315,7 @@ void HtPullPushMultiTeamTest::check_backward_dispatch_follows_forward_routing() 
     void* fwd_recv = nullptr;
     void* fwd_weights = nullptr;
     forward_dispatch(handle, 1, &fwd_recv, &fwd_weights, kNumTokens);
-    EXPECT_EQ(count_weight_errors(handle, fwd_recv, fwd_weights, 1), 0)
+    EXPECT_EQ(count_weight_errors(handle, fwd_recv, fwd_weights, 1, kNumTokens), 0)
         << "rank " << g_rank << " forward dispatch received wrong top-k weights";
 
     std::vector<nv_bfloat16> h_bwd(kNumTokens * kHidden);

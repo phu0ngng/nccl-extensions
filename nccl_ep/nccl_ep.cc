@@ -3336,11 +3336,11 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
             if (ep_group->config.overflow_policy == NCCL_EP_OVERFLOW_DROP) {
                 fprintf(stderr,
                         "ncclEpCreateGroup: pull-push across LSA teams does not support NCCL_EP_OVERFLOW_DROP\n");
-                return ncclInvalidUsage;
+                return reject_group(ncclInvalidUsage);
             }
             if (nccl_ep_env_flag_on(ep_group->env.ht_unfused_sync)) {
                 fprintf(stderr, "ncclEpCreateGroup: pull-push across LSA teams needs the fused head/tail sync\n");
-                return ncclInvalidUsage;
+                return reject_group(ncclInvalidUsage);
             }
         }
         if (nccl_ep_env_verbose(ep_group->env)) {
