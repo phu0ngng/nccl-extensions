@@ -502,7 +502,7 @@ __device__ __forceinline__ uint64_t ld_acquire_sys_global(const uint64_t* ptr) {
 
 __device__ __forceinline__ uint32_t ld_acquire_sys_global(const uint32_t* ptr) {
     uint32_t ret;
-    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(ret) : "l"(ptr));
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(ret) : "l"(ptr) : "memory");
     return ret;
 }
 
@@ -520,7 +520,7 @@ __device__ __forceinline__ int ld_acquire_cta(const int* ptr) {
 
 __device__ __forceinline__ uint32_t ld_acquire_cta(const uint32_t* ptr) {
     uint32_t ret;
-    asm volatile("ld.acquire.cta.u32 %0, [%1];" : "=r"(ret) : "l"(ptr));
+    asm volatile("ld.acquire.cta.u32 %0, [%1];" : "=r"(ret) : "l"(ptr) : "memory");
     return ret;
 }
 
