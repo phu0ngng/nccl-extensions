@@ -355,7 +355,8 @@ typedef struct {
     // LSA domains, PULL_PUSH supports only expert-major with forward combine,
     // and every rank must pass topk_weights to forward dispatch: a
     // rank without them returns an error while its peers can wait (see README
-    // for its other limits).
+    // for its other limits). With PULL_PUSH, if a rank with no tokens passes
+    // inputs outside a registered window, its LSA peers must do the same.
     ncclEpHtFlow_t ht_flow;
     // HT metadata exchange. All ranks must resolve to the same policy;
     // inconsistent API or environment configuration is unsupported. An

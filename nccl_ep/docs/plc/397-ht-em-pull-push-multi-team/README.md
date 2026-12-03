@@ -317,7 +317,7 @@ staging of r (expert_input_token), n ranks per team
   ...
   team B, token 0:   ...                       (own-team partials)
   ...
-  arrival counters:  [team][chunk]   uint32, at the end of the staging buffer, after the rows
+  arrival counters:  [team][chunk]   uint32, at the end of the mega buffer (single-team pull-count slot)
 
 RED of r:            [remote slot][token]       one reduced row, put source
 returned rows of s:  [remote slot][token]       combine_gin_G2S_tokens
@@ -427,7 +427,7 @@ combine round N (combine_expected_gin_flag_val)
 | :-- | :-- |
 | Dispatch landing buffer | `[token rows \| top-k weight rows \| scale rows]` per remote team, indexed by source token, read by teammates over NVLink |
 | Dispatch landing flags | `[remote slot, chunk]`, set by the wait warp, polled by teammates |
-| Combine staging (`expert_input_token`) | Own-team and rail-peer partials; `[team, chunk]` arrival counters at the end of the staging buffer (the single-team pull-count region) |
+| Combine staging (`expert_input_token`) | Own-team and rail-peer partials; `[team, chunk]` arrival counters at the end of the mega buffer (the single-team pull-count region), zeroed once by the init memset |
 | Rail rank masks (`rail_rank_mask`, handle) | `[source team, token]` LSA ranks of this team hit by the rail source's token, in the smallest unsigned word that holds the team; written by the scan, read by the reducer |
 | Combine RED | One reduced row per token per team, the RDMA put source |
 | Combine G2S tokens | Rows returned by the rail peers, `[remote slot, token]`, read by `CombineEpilogue` |

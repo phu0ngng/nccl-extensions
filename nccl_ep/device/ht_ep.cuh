@@ -1953,6 +1953,7 @@ __forceinline__ __device__ void dispatch_N2N_warp(
     const int n_mine = ht_gin_signals::gin_dispatch_num_chunks<TOKEN_ORDERED_TAIL, GLOBAL_CHANNELS,
                                                                MAX_CHUNKS_PER_RANK>(global_channel);
     ncclGinRequest_t chunk_done[GIN_WINDOW][NUM_REMOTE_LSA];
+    static_assert(!(TOKEN_ORDERED_TAIL && USE_WINDOW), "the token-ordered tail needs fewer chunks than the window");
 
     for (int n_posted = 0; n_posted < n_mine; ++n_posted) {
         const int cidx = ht_gin_signals::gin_dispatch_chunk_at<TOKEN_ORDERED_TAIL, GLOBAL_CHANNELS,
@@ -10125,8 +10126,8 @@ __device__ __forceinline__ uint64_t& combine_push_rdma_round() {
     return s_round;
 }
 
-// Several teams: thread 0 records this call's RDMA round before the block's first barrier, so no block's push
-// warps close the round first.
+// Several teams: thread 0 records this call's RDMA round before the block's push warps reach the tail barrier,
+// so no block's push warps close the round first.
 template <class Cfg>
 __device__ __forceinline__ void combine_push_rdma_begin_round(const combine_push_rdma_param_t& p) {
     if constexpr (Cfg::kTeams > 1) {
