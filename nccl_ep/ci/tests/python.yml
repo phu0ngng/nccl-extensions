@@ -29,6 +29,13 @@ tests:
     min_gpus: 1
     np: 1
 
+  - name: ep_python_signal_bindings
+    binary: "@bash"
+    args: >-
+      -c 'exec "${PYTHON_BIN}" "${CI_PROJECT_DIR}/python/ci/verify_ep_signal_bindings.py"'
+    min_gpus: 1
+    np: 1
+
   - name: ep_python_ll_em
     binary: "@bash"
     args: >-
@@ -178,6 +185,16 @@ tests:
     args: >-
       -c 'exec "${PYTHON_BIN}" "${CI_PROJECT_DIR}/nccl_ep/ep_test.py" "$@"' _
       -t ${tokens} -d ${hidden} -a ht -L em --alignment 8
+
+  # Hidden 2048 gives two combine chunks.
+  - name: ep_python_ht_em_signal
+    binary: "@bash"
+    args: >-
+      -c 'exec "${PYTHON_BIN}" "${CI_PROJECT_DIR}/nccl_ep/ep_test.py" "$@"' _
+      -t ${tokens} -d 2048 -a ht -L em --ht-flow pull-push --alignment 16 --signal
+    np: 4
+    env:
+      NCCL_LSA_TEAM_SIZE: "4"
 
   - name: ep_python_ll_em_mask
     binary: "@bash"

@@ -135,6 +135,13 @@ nccl_ep:
             post_alloc: |-
               self._ptr[0].size = sizeof(ncclEpDispatchInputs_t)
               self._ptr[0].magic = 0xC00FFFEE
+    ncclEpSignal_t:
+      AUTO_LOWPP_CLASS:
+        __config__:
+          __init__:
+            post_alloc: |-
+              self._ptr[0].size = sizeof(ncclEpSignal_t)
+              self._ptr[0].magic = 0xC00FFFEE
     ncclEpDispatchOutputs_t:
       AUTO_LOWPP_CLASS:
         __config__:
