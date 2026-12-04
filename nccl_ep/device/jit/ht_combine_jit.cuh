@@ -648,19 +648,19 @@ inline ncclResult_t launch_combine_push(
                 << backward_literal << ">(p);\n}\n";
             return src.str();
         }
-        // A signaled push lets the next launch in at entry; a push of later chunks first waits for the push before it.
+        // A signaled or programmatic push lets the next launch in at entry; a push of later chunks first waits for the
+        // push before it.
         src << "  extern __shared__ uint8_t smem_bytes[];\n";
         if (chunk_range) {
             src << "  if (p.chunk_begin > 0) {\n    ::nccl_ep::grid_dependency_wait();\n  }\n";
-        }
-        if (!signaled) {
-            src << "  if (p.programmatic) {\n    ::nccl_ep::grid_dependency_wait();\n  }\n";
         }
         if (drop) {
             src << "  const int32_t row_flag = ::ht_ep::combine_push_count_call(p.push_call);\n";
         }
         if (signaled) {
             src << "  ::nccl_ep::launch_dependents();\n";
+        } else {
+            src << "  if (p.programmatic) {\n    ::nccl_ep::launch_dependents();\n  }\n";
         }
         src << "  ::ht_ep::combine_push<" << top_k << ", " << hidden_int4 << ", " << token_dtype_literal
             << ", " << recipe_literal << ", " << backward_literal << ", " << kernel_chunk_size << ", "
@@ -690,8 +690,13 @@ inline ncclResult_t launch_combine_push(
             << "      p.chunk_begin,\n"
             << "      p.chunk_end,\n"
             << "      p.push_done,\n"
-            << "      " << (drop ? "row_flag" : "0") << ");\n"
-            << "}\n";
+            << "      " << (drop ? "row_flag" : "0") << ");\n";
+        // A programmatic unsignaled push completes after the kernel before it, as a signaled one does
+        // (combine_push_signaled_tail).
+        if (!signaled) {
+            src << "  if (p.programmatic && blockIdx.x == 0) {\n    ::nccl_ep::grid_dependency_wait();\n  }\n";
+        }
+        src << "}\n";
         return src.str();
     }();
 
