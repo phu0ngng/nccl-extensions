@@ -321,6 +321,15 @@ __global__ void afterCombineKernel(const int32_t* finished, int32_t* seen) {
     *seen = nccl_ep::ld_acquire_global(finished);
 }
 
+// The kernel before an unsignaled programmatic combine: lets it start once the work before is complete, then stores
+// finished = 1 after late_us.
+__global__ void triggerThenFinishKernel(int32_t* finished, int late_us) {
+    nccl_ep::grid_dependency_wait();
+    nccl_ep::launch_dependents();
+    spin_us(late_us);
+    nccl_ep::st_release_gpu_global(finished, 1);
+}
+
 // ---------------------------------------------------------------- shared fixture
 
 // Receive sizing of a group: the fixed budget, a small budget with overflow drop, or eager.
@@ -766,8 +775,9 @@ TEST_P(SignalCaseTest, MatchesPlain) {
     }
 }
 
-// After a signaled forward, an unsignaled backward dispatch and combine behind a kernel that lets them start early
-// read that kernel's rows once it finishes, and equal the same calls behind no such kernel.
+// After a signaled forward, an unsignaled backward combine behind a kernel that lets it start early completes after
+// that kernel, and an unsignaled backward dispatch behind one reads its rows once it finishes; both equal the same
+// calls behind no such kernel.
 TEST_F(SignalTest, UnsignaledBackwardAfterSignaledForward) {
     if (!ht_count_fused_active(handle_)) {
         GTEST_SKIP() << "only a fused pull-count forward launches programmatically";
@@ -777,23 +787,23 @@ TEST_F(SignalTest, UnsignaledBackwardAfterSignaledForward) {
     CUDA_ASSERT(cudaStreamSynchronize(g_stream));
     const std::vector<uint8_t> base = combine(nullptr, true);
 
-    // The producer is the kernel right before the combine: nothing else is queued in between.
-    poison(live_, 0xFF);
+    // The kernel right before the combine triggers once the inputs are complete: nothing else is queued in between.
     poison(x_, 0xAB);
     poison(xw_, 0xAB);
-    producerKernel<<<1, 1024, 0, g_stream>>>(
-        static_cast<const nv_bfloat16*>(ref_.tokens->data), static_cast<nv_bfloat16*>(live_->data), rows_, c_.hidden,
-        c_.hidden, 1, ready_, finished_, 0, kLateUs);
+    CUDA_ASSERT(cudaMemsetAsync(finished_, 0, 2 * sizeof(int32_t), g_stream));
+    CUDA_ASSERT(launch_programmatic(triggerThenFinishKernel, dim3(1), finished_, kLateUs));
     ncclEpCombineInputs_t in = NCCL_EP_COMBINE_INPUTS_INIT;
     ncclEpCombineOutputs_t out = NCCL_EP_COMBINE_OUTPUTS_INIT;
     ncclEpCombineConfig_t cfg = NCCL_EP_COMBINE_CONFIG_INIT;
-    in.tokens = live_;
+    in.tokens = ref_.tokens;
     in.topk_weights = ref_.topk_weights;
     out.tokens = x_;
     out.topk_weights = xw_;
     cfg.pass_direction = NCCL_EP_BWD_PASS;
     NCCL_ASSERT(ncclEpCombine(handle_, &in, &out, &cfg, g_stream));
+    CUDA_ASSERT(launch_programmatic(afterCombineKernel, dim3(1), static_cast<const int32_t*>(finished_), finished_ + 1));
     CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+    EXPECT_EQ(to_host(finished_ + 1, 1)[0], 1) << "the combine completed before the kernel before it";
     std::vector<uint8_t> got = bytes(x_, SIZE_MAX), w = bytes(xw_, SIZE_MAX);
     got.insert(got.end(), w.begin(), w.end());
     expect_same_bytes(got, base, c_.hidden * sizeof(nv_bfloat16), "backward combine behind a programmatic producer");
