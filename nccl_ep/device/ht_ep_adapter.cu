@@ -2889,11 +2889,13 @@ ncclResult_t launch_combine_push(
     bool force_ring,
     ::nccl_ep::CombinePushLaunch* launch_record,
     uint32_t* push_done,
-    uint64_t* push_call) {
+    uint64_t* push_call,
+    bool programmatic) {
     assert(row_bytes > 0 && (row_bytes % 16) == 0);
     assert(top_k > 0);
     assert(sm_count > 0);
     assert(tokens_per_rank > 0 && lsa_team_size > 0);
+    assert(!programmatic || (ready == nullptr && !flat && !unfused_sync));
     assert((push_done != nullptr) == (ready != nullptr) && (ready == nullptr || !unfused_sync));
     assert((ready != nullptr) == (chunk_int4 > 0));
     assert(0 <= chunk_begin && chunk_begin < chunk_end && (ready != nullptr || chunk_begin == 0));
@@ -2947,6 +2949,7 @@ ncclResult_t launch_combine_push(
     p.chunk_end = chunk_end;
     p.push_done = push_done;
     p.push_call = push_call;
+    p.programmatic = programmatic;
 
     if (unfused_sync) NCCLCHECK(jit::launch_lsa_head_sync(dcomm, head_sync_flag, stream));
     const ncclResult_t status = ::nccl_ep::ht::jit::launch_combine_push(

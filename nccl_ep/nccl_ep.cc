@@ -1018,6 +1018,8 @@ struct ncclEpGroup {
         uint64_t* combine_push_call = nullptr;
         // A push counted a call whose reduce did not launch: the words stay out of step for good.
         bool combine_push_done_stale = false;
+        // The last forward dispatch was a programmatic launch (see ht_backward_pdl).
+        bool is_pdl = false;
         uint64_t* dispatch_fwd_tail_signal_val = nullptr;
         uint64_t* dispatch_bwd_tail_signal_val = nullptr;
 
@@ -4257,6 +4259,12 @@ static HtProbWire ht_prob_wire_mode(ncclEpGroup_t group, int num_topk) {
 
 static bool ht_backward_pass(ncclEpPassDir_t pass_direction) {
     return pass_direction == NCCL_EP_BWD_PASS;
+}
+
+// An unsignaled backward launch may be a programmatic dependent when the last forward dispatch was one.
+static bool ht_backward_pdl(ncclEpGroup_t group, ncclEpHandle_t handle, ncclEpPassDir_t pass_direction) {
+    return group->ht_buffers.is_pdl && ht_backward_pass(pass_direction) && handle->layout != NCCL_EP_LAYOUT_FLAT &&
+           !nccl_ep_env_flag_on(group->env.ht_unfused_sync);
 }
 
 static const HtSmBudgets& ht_pass_sms(ncclEpGroup_t group, ncclEpPassDir_t pass_direction) {
@@ -8129,6 +8137,13 @@ ncclResult_t ncclEpDispatch(
                     // A signaled forward map: payload warps pull pooled chunks lowest expert first.
                     signal_args.chunk_table = pull_count_rebuild ? group->ht_buffers.pull_chunk_table : nullptr;
                 }
+                // A signaled forward with a fused head waits for the kernel before it at entry, so it may launch
+                // beside it.
+                const bool signaled_pdl = signal_args.tile_size > 0 && fused_head;
+                if (forward_dispatch) {
+                    group->ht_buffers.is_pdl = signaled_pdl;
+                }
+                const bool dispatch_pdl = signaled_pdl || ht_backward_pdl(group, handle, pass_direction);
                 NCCLCHECK(nccl_ep::ht::launch_dispatch_pull(
                     recv_x->data,
                     deliver_weights ? static_cast<float*>(recv_topk_weights->data) : nullptr,
@@ -8188,9 +8203,7 @@ ncclResult_t ncclEpDispatch(
                              ? group->env.ht_dispatch_dynamic_claim_min_tokens.value.ul
                              : 2048UL),
                     signal_args,
-                    // A signaled forward with a fused head waits for the kernel before it at entry, so it may launch
-                    // beside it.
-                    signal_args.tile_size > 0 && fused_head,
+                    dispatch_pdl,
                     stage_weights_src,
                     group->ht_buffers.expert_output_prob,
                     stage_weights_count));
@@ -9006,7 +9019,8 @@ ncclResult_t ncclEpCombine(
                     &group->last_combine_push_launch,
                     done,
                     // The push of a row's first chunk counts the call and stamps its rows.
-                    em_drop && chunk_begin == 0 ? group->ht_buffers.combine_push_call : nullptr);
+                    em_drop && chunk_begin == 0 ? group->ht_buffers.combine_push_call : nullptr,
+                    done == nullptr && ht_backward_pdl(group, handle, pass_direction));
             };
             const auto reduce = [&](int col_begin_int4, int col_end_int4, unsigned int shuffle_sms, bool gather_weights,
                                     uint32_t* done) {

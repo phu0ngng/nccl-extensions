@@ -8272,10 +8272,8 @@ __device__ __forceinline__ void dispatch_pull(
     int lsa_team_size,
     // Ordered pull only: pull_order_buckets.
     int pool_buckets) {
-    if constexpr (kSignal) {
-        if (dp.programmatic) {
-            nccl_ep::grid_dependency_wait();
-        }
+    if (dp.programmatic) {
+        nccl_ep::grid_dependency_wait();
     }
     uint8_t* __restrict__ recv_x_em = static_cast<uint8_t*>(dp.recv_x_em);
     float* __restrict__ recv_topk_weights_em = dp.recv_topk_weights_em;
@@ -9060,6 +9058,8 @@ struct combine_push_param_t {
     uint32_t* push_done;
     // Overflow drop, a push of a row's first chunk: its call word (combine_push_count_call); null otherwise.
     uint64_t* push_call;
+    // An unsignaled push launched as the programmatic dependent of the kernel before it: waits for it at entry.
+    bool programmatic;
 };
 
 // What one push adds to its done word, and one reduce or overflow-drop push to its call word (combine_call_share). A

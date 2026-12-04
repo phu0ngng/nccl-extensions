@@ -612,7 +612,9 @@ ncclResult_t launch_combine_push(
     // Signaled push whose reduce waits on this done word (combine_push_param_t::push_done); null otherwise.
     uint32_t* push_done,
     // Overflow drop, a push of a row's first chunk: its call word (combine_push_param_t::push_call); null otherwise.
-    uint64_t* push_call);
+    uint64_t* push_call,
+    // Unsignaled push as the programmatic dependent of the kernel before it (combine_push_param_t::programmatic).
+    bool programmatic);
 
 ncclResult_t launch_combine_reduce_stage(
     void* attn_output,
