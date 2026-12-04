@@ -7898,7 +7898,7 @@ struct dispatch_pull_param_t {
     // When set, head/tail sync runs as separate kernels; this kernel skips the inline sync.
     bool unfused_sync;
     // Launched as the programmatic dependent of the kernel before it, which it waits for at entry.
-    bool programmatic;
+    bool use_pdl;
     // Fused head sync: this rank's source top-k weights, copied to its staging before the head gate (count 0: none).
     const float* stage_weights_src;
     float* stage_weights_dst;
@@ -9005,7 +9005,7 @@ __device__ __forceinline__ void dispatch_pull(
     int lsa_team_size,
     // Ordered pull only: pull_order_buckets.
     int pool_buckets) {
-    if (dp.programmatic) {
+    if (dp.use_pdl) {
         nccl_ep::grid_dependency_wait();
     }
     uint8_t* __restrict__ recv_x_em = static_cast<uint8_t*>(dp.recv_x_em);
@@ -10479,7 +10479,7 @@ struct combine_push_param_t {
     uint64_t* push_call;
     // An unsignaled push launched as the programmatic dependent of the kernel before it: lets the next launch in at
     // entry, and block 0 waits for that kernel before exit.
-    bool programmatic;
+    bool use_pdl;
 };
 
 // Kernel parameter of the push combine across LSA teams.

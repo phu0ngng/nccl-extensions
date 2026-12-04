@@ -494,9 +494,9 @@ A consumer on another stream leaves room for every dispatch block to be resident
 before it on `stream` and runs `griddepcontrol.wait` at entry. That kernel completes only after every earlier kernel
 on `stream`: it is launched without programmatic stream serialization, or runs its own `griddepcontrol.wait`. While
 the group's last forward dispatch is such a dispatch, an unsignaled backward dispatch of an expert-major handle is
-also a programmatic dependent that waits at entry, with the same condition on the kernel before it. The push of an
-unsignaled backward combine is then a programmatic dependent too, without that wait (see "Combine readiness
-signaling"). Every other dispatch launches plainly.
+also a programmatic dependent that waits at entry, with the same condition on the kernel before it; flat handles and
+`NCCL_EP_HT_UNFUSED_SYNC` keep the plain launch. The push of an unsignaled backward combine is then a programmatic
+dependent too, without that wait (see "Combine readiness signaling"). Every other dispatch launches plainly.
 
 **Limits**
 

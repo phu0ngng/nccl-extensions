@@ -1026,8 +1026,8 @@ struct ncclEpGroup {
         uint64_t* combine_push_call = nullptr;
         // A push counted a call whose reduce did not launch: the words stay out of step for good.
         bool combine_push_done_stale = false;
-        // The last forward dispatch was a programmatic launch (see ht_backward_pdl).
-        bool is_pdl = false;
+        // The last forward dispatch was a PDL launch (see ht_backward_pdl).
+        bool last_forward_used_pdl = false;
         uint64_t* dispatch_fwd_tail_signal_val = nullptr;
         uint64_t* dispatch_bwd_tail_signal_val = nullptr;
 
@@ -4343,9 +4343,9 @@ static bool ht_backward_pass(ncclEpPassDir_t pass_direction) {
     return pass_direction == NCCL_EP_BWD_PASS;
 }
 
-// An unsignaled backward launch may be a programmatic dependent when the last forward dispatch was one.
+// An unsignaled backward launch may be a PDL dependent when the last forward dispatch was a PDL launch.
 static bool ht_backward_pdl(ncclEpGroup_t group, ncclEpHandle_t handle, ncclEpPassDir_t pass_direction) {
-    return group->ht_buffers.is_pdl && ht_backward_pass(pass_direction) && handle->layout != NCCL_EP_LAYOUT_FLAT &&
+    return group->ht_buffers.last_forward_used_pdl && ht_backward_pass(pass_direction) && handle->layout != NCCL_EP_LAYOUT_FLAT &&
            !nccl_ep_env_flag_on(group->env.ht_unfused_sync);
 }
 
@@ -8325,7 +8325,7 @@ ncclResult_t ncclEpDispatch(
                 // beside it.
                 const bool signaled_pdl = signal_args.tile_size > 0 && fused_head;
                 if (forward_dispatch) {
-                    group->ht_buffers.is_pdl = signaled_pdl;
+                    group->ht_buffers.last_forward_used_pdl = signaled_pdl;
                 }
                 const bool dispatch_pdl =
                     signaled_pdl || (signal_args.tile_size == 0 && ht_backward_pdl(group, handle, pass_direction));
@@ -9938,6 +9938,10 @@ void ncclEpGroup_test_getLastCombinePushLaunch(
     if (direct_store != nullptr) {
         *direct_store = group->last_combine_push_launch.direct_store;
     }
+}
+
+bool ncclEpGroup_test_getLastCombinePushUsedPdl(ncclEpGroup_t group) {
+    return group != nullptr && group->last_combine_push_launch.use_pdl;
 }
 
 void ncclEpGroup_test_getSmBudgets(

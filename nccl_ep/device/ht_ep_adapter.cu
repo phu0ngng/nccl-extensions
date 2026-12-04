@@ -2673,7 +2673,7 @@ ncclResult_t launch_dispatch_pull(
     int32_t* retained_slots,
     bool claim_dynamic,
     const dispatch_signal_param_t& signal,
-    bool programmatic,
+    bool use_pdl,
     const float* stage_weights_src,
     float* stage_weights_dst,
     int stage_weights_count,
@@ -2736,10 +2736,10 @@ ncclResult_t launch_dispatch_pull(
     p.grid_barrier_counter = grid_barrier_counter;
     p.unfused_sync = unfused_sync;
     p.sig = signal;
-    assert(!unfused_sync || !programmatic);
-    assert(!flat || !programmatic);
+    assert(!unfused_sync || !use_pdl);
+    assert(!flat || !use_pdl);
     assert(stage_weights_count == 0 || (layout_ready != nullptr && !unfused_sync));
-    p.programmatic = programmatic;
+    p.use_pdl = use_pdl;
     p.stage_weights_src = stage_weights_src;
     p.stage_weights_dst = stage_weights_dst;
     p.stage_weights_count = stage_weights_count;
@@ -2916,13 +2916,13 @@ ncclResult_t launch_combine_push(
     ::nccl_ep::CombinePushLaunch* launch_record,
     uint32_t* push_done,
     uint64_t* push_call,
-    bool programmatic,
+    bool use_pdl,
     const CombinePushRdma* rdma) {
     assert(row_bytes > 0 && (row_bytes % 16) == 0);
     assert(top_k > 0);
     assert(sm_count > 0);
     assert(tokens_per_rank > 0 && lsa_team_size > 0);
-    assert(!programmatic || (ready == nullptr && !flat && !unfused_sync));
+    assert(!use_pdl || (ready == nullptr && !flat && !unfused_sync));
     assert((push_done != nullptr) == (ready != nullptr) && (ready == nullptr || !unfused_sync));
     assert((ready != nullptr) == (chunk_int4 > 0));
     assert(0 <= chunk_begin && chunk_begin < chunk_end && (ready != nullptr || chunk_begin == 0));
@@ -2978,7 +2978,7 @@ ncclResult_t launch_combine_push(
     p.chunk_end = chunk_end;
     p.push_done = push_done;
     p.push_call = push_call;
-    p.programmatic = programmatic;
+    p.use_pdl = use_pdl;
 
     int num_lsa_teams = 1;
     int tokens_per_chunk = 1;
