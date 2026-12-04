@@ -8143,7 +8143,8 @@ ncclResult_t ncclEpDispatch(
                 if (forward_dispatch) {
                     group->ht_buffers.is_pdl = signaled_pdl;
                 }
-                const bool dispatch_pdl = signaled_pdl || ht_backward_pdl(group, handle, pass_direction);
+                const bool dispatch_pdl =
+                    signaled_pdl || (signal_args.tile_size == 0 && ht_backward_pdl(group, handle, pass_direction));
                 NCCLCHECK(nccl_ep::ht::launch_dispatch_pull(
                     recv_x->data,
                     deliver_weights ? static_cast<float*>(recv_topk_weights->data) : nullptr,
