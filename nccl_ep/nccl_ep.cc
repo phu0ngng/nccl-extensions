@@ -9021,7 +9021,7 @@ ncclResult_t ncclEpCombine(
                     done,
                     // The push of a row's first chunk counts the call and stamps its rows.
                     em_drop && chunk_begin == 0 ? group->ht_buffers.combine_push_call : nullptr,
-                    done == nullptr && ht_backward_pdl(group, handle, pass_direction));
+                    signal_args.ready == nullptr && ht_backward_pdl(group, handle, pass_direction));
             };
             const auto reduce = [&](int col_begin_int4, int col_end_int4, unsigned int shuffle_sms, bool gather_weights,
                                     uint32_t* done) {
