@@ -766,6 +766,39 @@ TEST_P(SignalCaseTest, MatchesPlain) {
     }
 }
 
+// After a signaled forward, an unsignaled backward combine behind a kernel that lets it start early reads that
+// kernel's rows once it finishes, and equals the same combine behind no such kernel.
+TEST_F(SignalTest, UnsignaledBackwardCombineAfterSignaledForward) {
+    if (!ht_count_fused_active(handle_)) {
+        GTEST_SKIP() << "only a fused pull-count forward launches programmatically";
+    }
+    rows_ = forward(handle_, ref_, nullptr);
+    queue_forward(handle_, out_, &sig_, -1, nullptr);
+    CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+    const std::vector<uint8_t> base = combine(nullptr, true);
+
+    // The producer is the kernel right before the combine: nothing else is queued in between.
+    poison(live_, 0xFF);
+    poison(x_, 0xAB);
+    poison(xw_, 0xAB);
+    producerKernel<<<1, 1024, 0, g_stream>>>(
+        static_cast<const nv_bfloat16*>(ref_.tokens->data), static_cast<nv_bfloat16*>(live_->data), rows_, c_.hidden,
+        c_.hidden, 1, ready_, finished_, 0, kLateUs);
+    ncclEpCombineInputs_t in = NCCL_EP_COMBINE_INPUTS_INIT;
+    ncclEpCombineOutputs_t out = NCCL_EP_COMBINE_OUTPUTS_INIT;
+    ncclEpCombineConfig_t cfg = NCCL_EP_COMBINE_CONFIG_INIT;
+    in.tokens = live_;
+    in.topk_weights = ref_.topk_weights;
+    out.tokens = x_;
+    out.topk_weights = xw_;
+    cfg.pass_direction = NCCL_EP_BWD_PASS;
+    NCCL_ASSERT(ncclEpCombine(handle_, &in, &out, &cfg, g_stream));
+    CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+    std::vector<uint8_t> got = bytes(x_, SIZE_MAX), w = bytes(xw_, SIZE_MAX);
+    got.insert(got.end(), w.begin(), w.end());
+    expect_same_bytes(got, base, c_.hidden * sizeof(nv_bfloat16), "backward combine behind a programmatic producer");
+}
+
 // NCCL_EP_HT_COMBINE_PUSH_LAST_CHUNK_SMS and NCCL_EP_HT_COMBINE_REDUCE_LAST_CHUNK_SMS, read at group creation: one SM
 // each; the combine SMs and every SM (the default reduce); different values on even and odd ranks; out-of-range
 // values, which are ignored; neither set; and the reduce alone. The base row in one-tile chunks splits, forward and

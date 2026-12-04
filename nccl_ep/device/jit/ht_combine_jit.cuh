@@ -690,6 +690,9 @@ inline ncclResult_t launch_combine_push(
         if (chunk_range) {
             src << "  if (p.chunk_begin > 0) {\n    ::nccl_ep::grid_dependency_wait();\n  }\n";
         }
+        if (!signaled) {
+            src << "  if (p.programmatic) {\n    ::nccl_ep::grid_dependency_wait();\n  }\n";
+        }
         if (drop) {
             src << "  const int32_t row_flag = ::ht_ep::combine_push_count_call(p.push_call);\n";
         }
@@ -749,7 +752,7 @@ inline ncclResult_t launch_combine_push(
                                            row_int4, slots, chunk_size, ring))
                                      : shape.dynamic_smem_bytes;
     variant.nucs = nucs;
-    variant.programmatic = signaled;
+    variant.programmatic = signaled || param.programmatic;
     // A signaled push starts on SMs that a max-shared-memory GEMM just left, and would keep their minimum-L1 split.
     variant.prefer_max_l1 = signaled;
     // Across LSA teams the blocks wait on rows pushed by other blocks: the whole grid must be resident. The driver
