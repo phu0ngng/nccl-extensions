@@ -8871,6 +8871,9 @@ __device__ __forceinline__ int pull_claim_em_rows(
     int hits = 0;
     for (int base = 0; base < top_k; base += 32) {
         const int k = base + lane;
+        // Read before the claim so the remote load overlaps it. Peers stage their weights in this launch
+        // (dispatch_pull_stage_weights).
+        const float w = (src_w != nullptr && k < top_k) ? __ldcg(src_w + k) : 0.0f;
         const int el = (k < top_k) ? static_cast<int>(topk_row[k]) - expert_base_gid : -1;
         const bool hit = el >= 0 && el < experts_per_rank;
         const unsigned hit_mask = __ballot_sync(0xffffffffu, hit);
@@ -8888,8 +8891,7 @@ __device__ __forceinline__ int pull_claim_em_rows(
         if (keep) {
             EP_DEVICE_ASSERT(es < caller_num_recv_tokens);
             if (src_w != nullptr) {
-                // Peers stage their weights in this launch (dispatch_pull_stage_weights).
-                recv_topk_weights_em[es] = __ldcg(src_w + k);
+                recv_topk_weights_em[es] = w;
             }
         }
         const unsigned mask = __ballot_sync(0xffffffffu, keep);
