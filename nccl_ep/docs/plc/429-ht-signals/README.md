@@ -56,8 +56,9 @@ compiles a separate JIT variant. Python exposes the fields as `nccl.ep.Signal`,
 The kernel that consumes a signal can be launched with programmatic stream serialization and start before the op
 ends. It must execute `griddepcontrol.wait` before it exits or triggers further work. A signaled forward dispatch
 that builds its maps is itself a programmatic dependent of the kernel before it. After it, an unsignaled backward
-dispatch and an unsignaled backward combine push are programmatic dependents too, and wait at entry. Other dispatches
-launch plainly.
+dispatch is a programmatic dependent too and waits at entry. An unsignaled backward combine push is one with no wait
+at entry: it completes after the kernel before it, which triggers only once the push's inputs are complete. Other
+dispatches launch plainly.
 
 ```text
 reset dispatch_signal and combine_signal to -1 (caller-owned)
