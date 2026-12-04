@@ -494,8 +494,9 @@ A consumer on another stream leaves room for every dispatch block to be resident
 before it on `stream` and runs `griddepcontrol.wait` at entry. That kernel completes only after every earlier kernel
 on `stream`: it is launched without programmatic stream serialization, or runs its own `griddepcontrol.wait`. While
 the group's last forward dispatch is such a dispatch, an unsignaled backward dispatch of an expert-major handle is
-also a programmatic dependent that waits at entry, with the same condition on the kernel before it; so is the push of
-an unsignaled backward combine (see "Combine readiness signaling"). Every other dispatch launches plainly.
+also a programmatic dependent that waits at entry, with the same condition on the kernel before it. The push of an
+unsignaled backward combine is then a programmatic dependent too, without that wait (see "Combine readiness
+signaling"). Every other dispatch launches plainly.
 
 **Limits**
 
@@ -596,9 +597,9 @@ columns [0, 2048) of every received row are written, then `signal[1] = 1` once [
 3. The reset of `signal`, and `inputs.topk_weights`, are complete before the producer starts.
 
 An unsignaled backward combine of an expert-major handle, while the group's last forward dispatch is a signaled one
-that builds its maps, also launches its push as the programmatic dependent of the kernel before it, but the push runs
-`griddepcontrol.wait` at entry. That kernel completes only after every earlier kernel on `stream`, as in "Dispatch
-launch".
+that builds its maps, also launches its push as the programmatic dependent of the kernel before it, with no
+`griddepcontrol.wait` at entry; the push completes after that kernel. Conditions 1 and 2 apply, and that kernel
+triggers only once `inputs.tokens` and `inputs.topk_weights` are complete.
 
 The push and the reduce are a programmatic chain: the reduce starts beside the push, reads the staging once the push
 has passed its LSA tail barrier, and completes after the push, which completes after the producer. A producer on
