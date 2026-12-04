@@ -75,6 +75,8 @@ void ncclEpGroup_test_getLastCombinePushLaunch(
 // Use the HT push combine load ring on any device where it fits, not only where
 // ht_combine_push_ring_enabled selects it, so tests can run the ring off Rubin.
 ncclResult_t ncclEpGroup_test_forceCombinePushRing(ncclEpGroup_t group, bool force);
+// Whether the last HT push combine launch of the group was a PDL dependent of the kernel before it.
+bool ncclEpGroup_test_getLastCombinePushUsedPdl(ncclEpGroup_t group);
 
 // The nccl_ep::ll::LlCombineKernel (device/ll_ep_adapter.cuh) that the last LL combine of the group resolved to, or -1
 // when none ran. Recorded on the host at call time, so it is valid right after ncclEpCombine returns.

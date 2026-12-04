@@ -797,9 +797,12 @@ TEST_F(SignalTest, UnsignaledBackwardAfterSignaledForward) {
         GTEST_SKIP() << "only a fused pull-count forward launches programmatically";
     }
     rows_ = forward(handle_, ref_, nullptr);
+    combine(nullptr, true);
+    EXPECT_FALSE(ncclEpGroup_test_getLastCombinePushUsedPdl(group_)) << "a plain forward keeps the plain launch";
     queue_forward(handle_, out_, &sig_, -1, nullptr);
     CUDA_ASSERT(cudaStreamSynchronize(g_stream));
     const std::vector<uint8_t> base = combine(nullptr, true);
+    EXPECT_TRUE(ncclEpGroup_test_getLastCombinePushUsedPdl(group_)) << "the backward push follows a PDL forward";
 
     // The kernel right before the combine triggers once the inputs are complete: nothing else is queued in between.
     poison(x_, 0xAB);
