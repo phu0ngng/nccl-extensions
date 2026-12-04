@@ -7169,6 +7169,11 @@ struct decoded_src_t {
 __device__ __forceinline__ decoded_src_t decode_src(int32_t g, int tokens_per_rank, int lsa_team_size) {
     return {(g / tokens_per_rank) % lsa_team_size, g % tokens_per_rank};
 }
+// Source of lane `lane` of a pull MAP chunk; chunk = token chunk * lsa_team_size + source rank.
+__device__ __forceinline__ decoded_src_t pull_chunk_src(size_t chunk, int lane, int lsa_team_size) {
+    return {static_cast<int>(chunk % lsa_team_size),
+            static_cast<int>(chunk / lsa_team_size) * kPullDispatchChunkTokens + lane};
+}
 
 // Block-uniform LSA grid head gate shared by pull dispatch and push combine.
 // TODO: try replacing the ncclLsaBarrier rendezvous with a bare peer-ptr + atomic-flag sync
@@ -7638,7 +7643,7 @@ __device__ __forceinline__ void pull_pool_publish(unsigned* pool_bits, int pool_
 }
 
 // Ordered MAP loop: kBatch chunks are scanned and claim their recv slots together so their latencies overlap, then
-// one fence orders their chunk entries and recv-slot sources before their pool bits.
+// one fence orders their chunk entries before their pool bits.
 template <int kBatch>
 __device__ __forceinline__ void dispatch_pull_map_ordered_chunks(
     const uint8_t* local_meta, size_t meta_stride, int topk_off_bytes, int tokens_per_rank, int top_k, int nRanks,
@@ -7656,20 +7661,19 @@ __device__ __forceinline__ void dispatch_pull_map_ordered_chunks(
             if (chunk >= total_chunks) {
                 break;
             }
-            const int r = static_cast<int>(chunk % nRanks);
-            const int t = static_cast<int>(chunk / nRanks) * 32 + lane;
+            const decoded_src_t src = pull_chunk_src(chunk, lane, nRanks);
             int n = 0;
             int emin = experts_per_rank;
-            if (t < tokens_per_rank) {
-                const uint8_t* row_base = local_meta + r * meta_stride + topk_off_bytes +
-                                          static_cast<size_t>(t) * top_k * sizeof(uint16_t);
+            if (src.token < tokens_per_rank) {
+                const uint8_t* row_base = local_meta + src.rank * meta_stride + topk_off_bytes +
+                                          static_cast<size_t>(src.token) * top_k * sizeof(uint16_t);
                 n = pull_scan_topk_row(row_base, top_k, row_vec_ok, expert_base_gid, experts_per_rank, emin);
             }
             bucket[i] = n > 0 ? emin / bucket_experts : kPullNoBucket;
             pmask_r[i] = __ballot_sync(0xffffffffu, n > 0);
             base_r[i] = 0;
             if (pmask_r[i] != 0 && lane == __ffs(pmask_r[i]) - 1) {
-                base_r[i] = atomicAdd(&rank_cursor[r], __popc(pmask_r[i]));
+                base_r[i] = atomicAdd(&rank_cursor[src.rank], __popc(pmask_r[i]));
             }
         }
 #pragma unroll
@@ -7678,22 +7682,22 @@ __device__ __forceinline__ void dispatch_pull_map_ordered_chunks(
             if (chunk >= total_chunks) {
                 break;
             }
-            const int r = static_cast<int>(chunk % nRanks);
+            const decoded_src_t src = pull_chunk_src(chunk, lane, nRanks);
             if (pmask_r[i] != 0) {
                 base_r[i] = __shfl_sync(0xffffffffu, base_r[i], __ffs(pmask_r[i]) - 1);
             }
-            const int recv_slot = s_base[r] + base_r[i] + __popc(pmask_r[i] & ((1u << lane) - 1));
+            const int recv_slot = s_base[src.rank] + base_r[i] + __popc(pmask_r[i] & ((1u << lane) - 1));
             // Overflowing slots are skipped (see the plain MAP loop).
             if (bucket[i] != kPullNoBucket && slot_overflows(recv_slot, flat_recv_capacity)) {
                 bucket[i] = kPullNoBucket;
             }
             if (bucket[i] != kPullNoBucket) {
-                recv_slot_to_src[recv_slot] = r * tokens_per_rank + static_cast<int>(chunk / nRanks) * 32 + lane;
+                recv_slot_to_src[recv_slot] = src.rank * tokens_per_rank + src.token;
             }
             pull_dispatch_chunk_entry_t* entry = reinterpret_cast<pull_dispatch_chunk_entry_t*>(chunk_table) + chunk;
             reinterpret_cast<uint8_t*>(entry->bucket_words)[lane] = static_cast<uint8_t>(bucket[i]);
             if (lane == 0) {
-                entry->slot_base = s_base[r] + base_r[i];
+                entry->slot_base = s_base[src.rank] + base_r[i];
                 entry->lane_mask = pmask_r[i];
             }
         }
@@ -8141,8 +8145,9 @@ __device__ __forceinline__ unsigned pull_pool_split_chunk(
 }
 
 // Ordered pull, one payload warp: once the block's layout is ready, takes chunks from the pool lowest bucket first and
-// pulls their tokens of that bucket, until the MAP warps are done and the pool is empty. flush() publishes the warp's
-// held rows after each of its first startup_tokens tokens and whenever the pool is empty.
+// pulls their tokens of that bucket, until the MAP warps are done and the pool is empty. process_slot(slot, chunk, l)
+// pulls the token of lane l of the chunk into its recv slot. flush() publishes the warp's held rows after each of its
+// first startup_tokens tokens and whenever the pool is empty.
 template <class ProcessSlot, class Flush>
 __device__ __forceinline__ void dispatch_pull_drain_pool(
     unsigned* pool, int pool_words, int buckets, uint8_t* chunk_table, bool token_claims, int startup_tokens, int lane,
@@ -8199,8 +8204,8 @@ __device__ __forceinline__ void dispatch_pull_drain_pool(
         __syncwarp();
         const int bucket = w / pool_words;
         const int ordinal = (w % pool_words) * 32 + bit;
-        pull_dispatch_chunk_entry_t* entry =
-            reinterpret_cast<pull_dispatch_chunk_entry_t*>(chunk_table) + pull_pool_chunk(ordinal);
+        const size_t chunk = pull_pool_chunk(ordinal);
+        pull_dispatch_chunk_entry_t* entry = reinterpret_cast<pull_dispatch_chunk_entry_t*>(chunk_table) + chunk;
         const int slot_base = __ldcg(&entry->slot_base);
         const unsigned pmask = __ldcg(&entry->lane_mask);
         // Atomic word load: a concurrent split of another bucket may be updating a byte of this word.
@@ -8212,7 +8217,7 @@ __device__ __forceinline__ void dispatch_pull_drain_pool(
         while (group != 0) {
             const int l = __ffs(group) - 1;
             group &= group - 1;
-            process_slot(slot_base + __popc(pmask & ((1u << l) - 1)));
+            process_slot(slot_base + __popc(pmask & ((1u << l) - 1)), chunk, l);
             if (flushed < startup_tokens) {
                 ++flushed;
                 flush();
@@ -8435,11 +8440,8 @@ __device__ __forceinline__ void dispatch_pull(
     const int gwarp = static_cast<int>(blockIdx.x) * PullWarps + warp_id;
     // Each row's token store and, with kScaleTma, its scale store commit one bulk group each.
     dispatch_signal_store_t<kScaleTma ? 2 : 1> signal_stores;
-    // Read + scatter one recv slot: NVLink token pull + destination resolve + EM store.
-    auto process_slot = [&](int token) {
-        // Decode the source (rank, token) that routes to this recv slot.
-        const int32_t g = recv_slot_to_src[token];
-        const decoded_src_t src_id = decode_src(g, tokens_per_rank, lsa_team_size);
+    // Read + scatter one recv slot from its source: NVLink token pull + destination resolve + EM store.
+    auto process_src = [&](int token, decoded_src_t src_id) {
         const int src_rank = src_id.rank;
         const int src_token = src_id.token;
         const int4* src = reinterpret_cast<const int4*>(peer_input_ptrs[src_rank]) +
@@ -8538,6 +8540,10 @@ __device__ __forceinline__ void dispatch_pull(
             }
         }
         bulk_wait_reads(lane);
+    };
+    // Decode the source (rank, token) that routes to this recv slot.
+    auto process_slot = [&](int token) {
+        process_src(token, decode_src(recv_slot_to_src[token], tokens_per_rank, lsa_team_size));
     };
 
     if constexpr (kFusedMap) {
@@ -8644,9 +8650,14 @@ __device__ __forceinline__ void dispatch_pull(
                 const bool token_claims = pull_pool_token_claims(
                     tokens_per_rank, top_k, experts_per_rank, nccl_ep::ceil_div(experts_per_rank, pool_buckets),
                     kPayloadWarps);
-                dispatch_pull_drain_pool(s_pool, pool_words, pool_buckets, dp.sig.chunk_table, token_claims,
-                                         kPullSignalStartupFlush / BlocksPerSm, lane, process_slot,
-                                         [&] { signal_stores.drain(lane, sig); });
+                // The chunk gives each token's source, so the pull does not wait on a recv_slot_to_src read.
+                dispatch_pull_drain_pool(
+                    s_pool, pool_words, pool_buckets, dp.sig.chunk_table, token_claims,
+                    kPullSignalStartupFlush / BlocksPerSm, lane,
+                    [&](int token, size_t chunk, int src_lane) {
+                        process_src(token, pull_chunk_src(chunk, src_lane, lsa_team_size));
+                    },
+                    [&] { signal_stores.drain(lane, sig); });
                 signal_stores.drain(lane, sig);
             }
         } else if constexpr (kSignal) {
