@@ -10477,7 +10477,8 @@ struct combine_push_param_t {
     uint32_t* push_done;
     // Overflow drop, a push of a row's first chunk: its call word (combine_push_count_call); null otherwise.
     uint64_t* push_call;
-    // An unsignaled push launched as the programmatic dependent of the kernel before it: waits for it at entry.
+    // An unsignaled push launched as the programmatic dependent of the kernel before it: lets the next launch in at
+    // entry, and block 0 waits for that kernel before exit.
     bool programmatic;
 };
 
