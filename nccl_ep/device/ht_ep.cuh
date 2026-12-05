@@ -6074,19 +6074,33 @@ struct pull_rdma_roles {
     }
 
     // Wait until the chunk that holds `token` of `landing_team` landed at the LSA peer (peer_rank,
-    // peer_window). landed caches the last chunk this warp saw, so a run of rows polls once.
+    // peer_window). landed caches the last chunk this warp saw, so a run of rows polls once. A chunk that has not
+    // landed yet runs before_wait first (nullptr: none).
+    template <class BeforeWait>
     __device__ static void wait_landing(
         const param_t& p, const uint8_t* peer_window, int peer_rank, int landing_team, int token, int lane,
-        int& landed) {
+        int& landed, BeforeWait&& before_wait) {
         const int chunk = landing_team * kMaxChunks + token / TOKENS_PER_CHUNK;
         const int key = peer_rank * (LSA_TEAMS - 1) * kMaxChunks + chunk;
         if (key == landed) {
             return;
         }
-        if (lane == 0) {
+        const auto landing_flag = [&] {
             const size_t flags_offset =
                 reinterpret_cast<const uint8_t*>(p.gin_G2S_flags) - reinterpret_cast<const uint8_t*>(p.gin_base_ptr);
-            const uint64_t* flag = reinterpret_cast<const uint64_t*>(peer_window + flags_offset) + chunk;
+            return reinterpret_cast<const uint64_t*>(peer_window + flags_offset) + chunk;
+        };
+        if constexpr (!std::is_null_pointer_v<std::decay_t<BeforeWait>>) {
+            int ready = 0;
+            if (lane == 0) {
+                ready = nccl_ep::ld_acquire_sys_global(landing_flag()) >= *p.expected_gin_flag_val;
+            }
+            if (__shfl_sync(0xffffffffu, ready, 0) == 0) {
+                before_wait();
+            }
+        }
+        if (lane == 0) {
+            const uint64_t* flag = landing_flag();
             const uint64_t expected = *p.expected_gin_flag_val;
             while (nccl_ep::ld_acquire_sys_global(flag) < expected) {
             }
@@ -7915,7 +7929,7 @@ struct dispatch_signal_ctx_t {
     int32_t* signal;
     uint32_t* tile_fill;
     // Recv slot + 1 of the token whose lowest EM row this is, else 0, built per call by build_row_map. Zero between
-    // calls. Unused by a pull that builds its maps (row_map false).
+    // calls. Unused by a pull that builds its maps (row_map false) or that spans LSA teams.
     int32_t* first_row;
     // Blocks that finished build_row_map: the group's grid barrier counter word 1, which the tail resets.
     int* built;
@@ -8920,23 +8934,24 @@ __device__ __forceinline__ void dispatch_pull_landing_slots(
 }
 
 // Several LSA teams: token, weight and scale rows of a remote team's source in its landing
-// (dispatch_landing_rows), once its chunk landed. All null for an own-team source.
+// (dispatch_landing_rows), once its chunk landed (before_wait: see wait_landing). All null for an own-team source.
 struct pull_landing_rows_t {
     const int4* token;
     const float* weights;
     const uint8_t* scales;
 };
 
-template <bool kScales, class RdmaRoles>
+template <bool kScales, class RdmaRoles, class BeforeWait>
 __device__ __forceinline__ pull_landing_rows_t dispatch_pull_landing_rows(
-    const dispatch_pull_teams_param_t& tp, const decoded_src_t& src_id, bool weights, int lane, int& landed) {
+    const dispatch_pull_teams_param_t& tp, const decoded_src_t& src_id, bool weights, int lane, int& landed,
+    BeforeWait&& before_wait) {
     pull_landing_rows_t rows{nullptr, nullptr, nullptr};
     if (src_id.team == tp.rdma.lsa_team) {
         return rows;
     }
     const int landing_team = rdma_remote_slot(src_id.team, tp.rdma.lsa_team);
     const uint8_t* peer_window = tp.peer_landing_ptrs[src_id.rank];
-    RdmaRoles::wait_landing(tp.rdma, peer_window, src_id.rank, landing_team, src_id.token, lane, landed);
+    RdmaRoles::wait_landing(tp.rdma, peer_window, src_id.rank, landing_team, src_id.token, lane, landed, before_wait);
     const dispatch_landing_rows_t at = dispatch_landing_rows(
         &tp.rdma.mr_info, landing_team, src_id.token, tp.pull.row_bytes, tp.rdma.wire_prob_floats * sizeof(float),
         tp.pull.scale_row_bytes);
@@ -9037,7 +9052,6 @@ __device__ __forceinline__ void dispatch_pull(
     const int warp_id = threadIdx.x / kPullDispatchThreadsPerSlot;
     const int lane = threadIdx.x & (kPullDispatchThreadsPerSlot - 1);
     constexpr int kRdmaFirstWarp = PullWarps + kExtraPadWarps;
-    static_assert(RdmaRoles::kWarps == 0 || !kSignal, "dispatch signals run within one LSA team");
     // The RDMA warps follow the pad warps and count as pad warps, but run the RDMA roles instead.
     const bool is_rdma = RdmaRoles::kWarps > 0 && warp_id >= kRdmaFirstWarp;
     const bool is_pad = kMapPads ? warp_id < kMapWarps : warp_id >= PullWarps;
@@ -9130,7 +9144,14 @@ __device__ __forceinline__ void dispatch_pull(
         // Landing rows change during the kernel: read them coherently, not through __ldg.
         pull_landing_rows_t landing{nullptr, nullptr, nullptr};
         if constexpr (RdmaRoles::kRemoteRanks > 0) {
-            landing = dispatch_pull_landing_rows<kFwd, RdmaRoles>(*tp, src_id, copy_weights, lane, landed);
+            // Signaled, a warp publishes the rows it holds before it waits on a landing.
+            if constexpr (kSignal) {
+                landing = dispatch_pull_landing_rows<kFwd, RdmaRoles>(*tp, src_id, copy_weights, lane, landed,
+                                                                      [&] { signal_stores.drain(lane, sig); });
+            } else {
+                landing = dispatch_pull_landing_rows<kFwd, RdmaRoles>(*tp, src_id, copy_weights, lane, landed,
+                                                                      nullptr);
+            }
             if (landing.token != nullptr) {
                 src = landing.token;
             }
@@ -9280,8 +9301,11 @@ __device__ __forceinline__ void dispatch_pull(
     } else if (!unfused_sync) {
         if constexpr (kSignal) {
             // The row map reads only this rank's maps, so every thread builds it while the gate waits on the peers.
-            sig.build_row_map(flat2em_slot_map, *num_recv_tokens_dev, top_k,
-                              static_cast<int>(expert_token_offsets[experts_per_rank]));
+            // Across LSA teams the pull walks in landing order (dispatch_pull_landing_slots) and needs none.
+            if constexpr (RdmaRoles::kWarps == 0) {
+                sig.build_row_map(flat2em_slot_map, *num_recv_tokens_dev, top_k,
+                                  static_cast<int>(expert_token_offsets[experts_per_rank]));
+            }
             sig.clear_tile_counters(max_recv_tokens_per_rank);
             sig.arrive_row_map();
             lsa_grid_head_gate(dcomm, head_sync_flag);
@@ -9366,7 +9390,7 @@ __device__ __forceinline__ void dispatch_pull(
                     [&] { signal_stores.drain(lane, sig); });
                 signal_stores.drain(lane, sig);
             }
-        } else if constexpr (kSignal) {
+        } else if constexpr (kSignal && RdmaRoles::kWarps == 0) {
             if (!is_map) {
                 sig.pull_in_row_order(static_cast<int>(expert_token_offsets[experts_per_rank]),
                                       static_cast<int>(blockIdx.x) * kPayloadWarps + payload_warp,
@@ -9413,8 +9437,23 @@ __device__ __forceinline__ void dispatch_pull(
                 }
             }
         } else if constexpr (RdmaRoles::kWarps > 0) {
-            dispatch_pull_landing_slots<RdmaRoles::kRemoteRanks>(
-                process_slot, *tp, gwarp, kNWarps, lsa_team_size, lane);
+            if constexpr (kSignal) {
+                // Each warp publishes the rows of its first tokens at once, as the walk in row order does.
+                int startup = 0;
+                auto process_and_flush = [&](int token) {
+                    process_slot(token);
+                    if (startup < kPullSignalStartupFlush / BlocksPerSm) {
+                        ++startup;
+                        signal_stores.drain(lane, sig);
+                    }
+                };
+                dispatch_pull_landing_slots<RdmaRoles::kRemoteRanks>(
+                    process_and_flush, *tp, gwarp, kNWarps, lsa_team_size, lane);
+                signal_stores.drain(lane, sig);
+            } else {
+                dispatch_pull_landing_slots<RdmaRoles::kRemoteRanks>(
+                    process_slot, *tp, gwarp, kNWarps, lsa_team_size, lane);
+            }
         } else {
             const int num_recv = *num_recv_tokens_dev;
             const int num_waves = (num_recv + kNWarps - 1) / kNWarps;
@@ -9854,6 +9893,7 @@ constexpr int kCombinePushRedWarps = 8;
 constexpr int kCombinePushRedBarrier = 1;    // named barrier of the reducer warps
 constexpr int kCombinePushRolesBarrier = 2;  // reducer + RDMA warps
 constexpr int kCombinePushTailBarrier = 3;   // push warps (several teams)
+constexpr int kCombinePushReadyBarrier = 4;  // push warps (several teams), after a signaled chunk's ready wait
 // Reducer row sum: 4 x 16 B of each of 2 ranks per lane, so a warp keeps 8 loads in flight at the
 // register cap of the push block.
 constexpr int kCombinePushRedUnroll = 4;
@@ -10742,12 +10782,14 @@ struct combine_push_chunk_store_t {
 // Block-uniform end of a signaled push: the tail barrier, then completion after the kernel before it. The elected
 // block adds kCombinePushDoneQuota to push_done once the LSA barrier has passed, which the reduce waits on
 // (combine_reduce_wait_push), and only block 0 waits, which still orders the grid's completion after that kernel's.
-__device__ __forceinline__ void combine_push_signaled_tail(
+// Returns true in the elected block.
+__device__ __forceinline__ bool combine_push_signaled_tail(
     ncclDevComm_t* dcomm,
     uint32_t* grid_barrier_counter,
     uint32_t* head_sync_flag,
     uint32_t* push_done) {
-    if (lsa_grid_tail_barrier(dcomm, grid_barrier_counter, head_sync_flag)) {
+    const bool last_block = lsa_grid_tail_barrier(dcomm, grid_barrier_counter, head_sync_flag);
+    if (last_block) {
         if (threadIdx.x == 0) {
             nccl_ep::red_add_release_sys_global(push_done, kCombinePushDoneQuota);
         }
@@ -10755,6 +10797,7 @@ __device__ __forceinline__ void combine_push_signaled_tail(
     if (blockIdx.x == 0) {
         nccl_ep::grid_dependency_wait();
     }
+    return last_block;
 }
 
 // One chunk of the signaled push: columns [chunk * kChunkInt4, + kChunkInt4) of every row, clamped to the row. The
@@ -10764,9 +10807,11 @@ __device__ __forceinline__ void combine_push_signaled_tail(
 // the grid-wide pool, as no other chunk shares its counter. A row with one copy is stored as loaded. The chunk
 // geometry is compile-time, so a one-tile chunk keeps two copies of loads in flight per lane. A chunk narrower than
 // the row's tile takes a narrower slot (combine_push_group_threads), up to four rows per warp. Overflow drop: the
-// chunk-0 pass marks each row pushed with row_flag.
+// chunk-0 pass marks each row pushed with row_flag. Across LSA teams the push warps walk every chunk in the order of
+// combine_push_order_t, so a warp pushes all chunks of its rows, and count a remote source's row at its rail peer after
+// its last chunk.
 template <int MaxTopK, int HiddenInt4, ncclDataType_t kTokenDtype, bool BACKWARD_COMBINE, int kChunkInt4,
-          bool kDirectStore>
+          bool kDirectStore, class RdmaCfg>
 __device__ __forceinline__ void combine_push_signaled_chunk(
     void* const* __restrict__ peer_staging_ptrs,
     const uint8_t* __restrict__ recv_x_em,
@@ -10788,7 +10833,8 @@ __device__ __forceinline__ void combine_push_signaled_chunk(
     int4** s_dst,
     int4* my_row,
     size_t row_flag_offset,
-    int32_t row_flag) {
+    int32_t row_flag,
+    const combine_push_rdma_param_t& rdma) {
     constexpr int kThreadsPerSlot = combine_push_group_threads(HiddenInt4, kChunkInt4, MaxTopK);
     constexpr int kGroups = 32 / kThreadsPerSlot;
     constexpr int kRowBytes = HiddenInt4 * 16;
@@ -10813,8 +10859,14 @@ __device__ __forceinline__ void combine_push_signaled_chunk(
     const unsigned group_mask =
         kGroups == 1 ? 0xFFFFFFFFu : ((1u << kThreadsPerSlot) - 1u) << (group * kThreadsPerSlot);
 
-    combine_push_claim_t<true, kGroups> claim;
-    if constexpr (kNumChunks == 1) {
+    constexpr bool kRemote = RdmaCfg::kTeams > 1;
+    [[maybe_unused]] const int push_threads = static_cast<int>(blockDim.x) - RdmaCfg::kExtraWarps * 32;
+    using Claim = std::conditional_t<kRemote, combine_push_order_t<RdmaCfg>, combine_push_claim_t<true, kGroups>>;
+    Claim claim;
+    if constexpr (kRemote) {
+        claim.init(recv_slot_to_src, num_recv, push_threads / 32, slot_in_block, my_lsa_rank, lsa_team_size,
+                   static_cast<int>(tokens_div.divisor), rdma.lsa_team);
+    } else if constexpr (kNumChunks == 1) {
         claim.init(num_recv, my_lsa_rank, lsa_team_size, kRowBytes, static_cast<int>(blockDim.x) / kThreadsPerSlot,
                    slot_in_block, true);
     } else {
@@ -10823,7 +10875,7 @@ __device__ __forceinline__ void combine_push_signaled_chunk(
     // Several groups per warp: more says whether the warp claimed rows, as a group may claim none.
     bool more = true;
     auto next_slot = [&]() {
-        if constexpr (kNumChunks == 1) {
+        if constexpr (kRemote || kNumChunks == 1) {
             return claim.next(block_counter, pool_counter, tid % 32, group, more);
         } else {
             return claim.next_in_block(block_counter, tid % 32, group, more);
@@ -10856,7 +10908,12 @@ __device__ __forceinline__ void combine_push_signaled_chunk(
             while (nccl_ep::ld_acquire_global(ready + chunk) != chunk) {
             }
         }
-        __syncthreads();
+        // Across LSA teams the reducer and RDMA warps take no part.
+        if constexpr (kRemote) {
+            nccl_ep::named_barrier_sync(kCombinePushReadyBarrier, push_threads);
+        } else {
+            __syncthreads();
+        }
     }
 
     auto src_j = [&](int tile, int u) { return wlane + (tile * kHiddenVec + u) * kThreadsPerSlot; };
@@ -10864,6 +10921,7 @@ __device__ __forceinline__ void combine_push_signaled_chunk(
         return (tile * kHiddenVec + u) < kElemsPerThread && src_j(tile, u) < width;
     };
     bool stored = false;  // this group has a TMA store in flight from its buffer
+    uint32_t* arrival = nullptr;  // across LSA teams, lane 0: the arrival counter of a remote source's row
     // The loop is warp-uniform; with several groups per warp a group may hold no row (slot_valid).
     while (kGroups == 1 ? slot < num_recv : more) {
         const bool slot_valid = kGroups == 1 || slot < num_recv;
@@ -10876,7 +10934,12 @@ __device__ __forceinline__ void combine_push_signaled_chunk(
         if (wlane == 0 && slot_valid) {
             // Decode the destination attn (rank, token) this recv slot returns to.
             const decoded_src_t dst_id = decode_src_fast(next_src, tokens_div, lsa_team_size);
-            const int64_t dst_row = static_cast<int64_t>(dst_id.token) * lsa_team_size + my_lsa_rank;
+            int64_t dst_row = static_cast<int64_t>(dst_id.token) * lsa_team_size + my_lsa_rank;
+            // Across LSA teams the staging holds one [token, LSA rank] block per source team.
+            if constexpr (kRemote) {
+                dst_row += static_cast<int64_t>(dst_id.team) * tokens_div.divisor * lsa_team_size;
+                arrival = combine_push_arrival_counter<RdmaCfg>(peer_staging_ptrs[dst_id.rank], rdma, dst_id);
+            }
             s_dst[slot_in_block] = reinterpret_cast<int4*>(
                 static_cast<uint8_t*>(peer_staging_ptrs[dst_id.rank]) +
                 static_cast<size_t>(dst_row) * comb_stage_push_stride_bytes(kRowBytes, false, BACKWARD_COMBINE) +
@@ -10988,6 +11051,9 @@ __device__ __forceinline__ void combine_push_signaled_chunk(
         }
         if (slot_valid) {
             store.flush(wlane, width, group_mask);
+            if (wlane == 0 && chunk == kNumChunks - 1) {
+                combine_push_arrival_release<RdmaCfg>(arrival);
+            }
         }
         __syncwarp();  // s_flat2em and s_dst are rewritten for the next row
     }
@@ -11072,7 +11138,7 @@ __device__ __forceinline__ void combine_push(
     static_assert(kThreadsPerSlot == 32 || (kSignal && kClaimDynamic), "a slot group serves the signaled push");
     constexpr int kGroups = 32 / kThreadsPerSlot;
     constexpr int kMaxSlots = kCombinePushThreads / kThreadsPerSlot;
-    static_assert(RdmaCfg::kTeams == 1 || (!kSignal && kThreadsPerSlot == 32), "signals run within one LSA team");
+    static_assert(RdmaCfg::kTeams == 1 || kThreadsPerSlot == 32, "across LSA teams a warp pushes one row");
     // Sized at launch; across LSA teams the last RdmaCfg::kExtraWarps warps reduce and RDMA-put.
     const int kSlotsPerBlock = static_cast<int>(blockDim.x) / kThreadsPerSlot - RdmaCfg::kExtraWarps;
     constexpr int kElemsPerThread = (HiddenInt4 + kThreadsPerSlot - 1) / kThreadsPerSlot;
@@ -11124,7 +11190,8 @@ __device__ __forceinline__ void combine_push(
     // combine_head_sync_counter word (idle in pull/push), cleared by lsa_grid_tail_barrier.
     // Signaled: one block counter per chunk; the block's own region only, as the one pool counter
     // cannot serve several chunks (a single-chunk push of rows over kPoolMinRowBytes takes the pool too).
-    static_assert(!kSignal || kClaimDynamic, "a signaled push claims each chunk's rows dynamically");
+    static_assert(!kSignal || kClaimDynamic || RdmaCfg::kTeams > 1,
+                  "a signaled push on one LSA team claims each chunk's rows dynamically");
     constexpr int kClaimCounters = kSignal ? kNumChunks : 1;
     __shared__ int s_claim[kClaimCounters];
     // The static smem must fit what combine_push_slots_per_block and combine_push_ring_depth reserve.
@@ -11159,17 +11226,28 @@ __device__ __forceinline__ void combine_push(
     const tokens_fast_div_t tokens_div = make_tokens_fast_div(static_cast<uint32_t>(tokens_per_rank));
     // Signaled: one block-wide pass per chunk (combine_push_signaled_chunk).
     if constexpr (kSignal) {
+        combine_push_rdma_begin_round<RdmaCfg>(rdma);
         __syncthreads();
+        // Across LSA teams the warps past the push warps reduce and return the rail peers' rows meanwhile.
+        bool push_warp = true;
+        if constexpr (RdmaCfg::kTeams > 1) {
+            push_warp = slot_in_block < kSlotsPerBlock;
+            if (!push_warp) {
+                combine_push_rdma_roles<RdmaCfg, HiddenInt4, kTokenDtype>(
+                    rdma, combine_push_rdma_round(), dcomm, static_cast<uint8_t*>(peer_staging_ptrs[my_lsa_rank]),
+                    tokens_per_rank);
+            }
+        }
         const int num_recv_w = __reduce_max_sync(0xFFFFFFFFu, num_recv);  // warp-uniform
         // A whole push keeps its compile-time loop.
         const int first_chunk = kChunkRange ? chunk_begin : 0;
         const int end_chunk = kChunkRange ? chunk_end : kNumChunks;
-        for (int c = first_chunk; c < end_chunk; c++) {
+        for (int c = first_chunk; push_warp && c < end_chunk; c++) {
             combine_push_signaled_chunk<MaxTopK, HiddenInt4, kTokenDtype, BACKWARD_COMBINE,
-                                        combine_push_chunk_size(HiddenInt4, kChunkSize), kDirectStore>(
+                                        combine_push_chunk_size(HiddenInt4, kChunkSize), kDirectStore, RdmaCfg>(
                 peer_staging_ptrs, recv_x_em, flat2em_slot_map, recv_slot_to_src, num_recv_w, top_k,
                 caller_num_recv_tokens, my_lsa_rank, tokens_div, lsa_team_size, topk_weights_em, srcpos_map, ready, c,
-                &s_claim[c], pool_counter, smem_flat2em_slot_map, s_dst, my_row, row_flag_offset, row_flag);
+                &s_claim[c], pool_counter, smem_flat2em_slot_map, s_dst, my_row, row_flag_offset, row_flag, rdma);
         }
         // The TMA stores complete before the tail sync publishes the rows.
         combine_push_chunk_store_t<kDirectStore>::drain(wlane);
@@ -11178,7 +11256,9 @@ __device__ __forceinline__ void combine_push(
             nccl_ep::fence_proxy_async();
         }
         __syncwarp();
-        combine_push_signaled_tail(dcomm, grid_barrier_counter, head_sync_flag, push_done);
+        // The whole block reaches the tail, so across LSA teams push_done also covers the rows returned here.
+        combine_push_rdma_round_end<RdmaCfg>(
+            rdma, combine_push_signaled_tail(dcomm, grid_barrier_counter, head_sync_flag, push_done));
         return;
     }
     combine_push_rdma_begin_round<RdmaCfg>(rdma);

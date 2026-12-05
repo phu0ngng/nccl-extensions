@@ -68,10 +68,11 @@ FC2: write a column chunk for every row, fence, publish combine_signal[chunk]
 ncclEpCombine(..., inputs.combine_signal)      -> pushes each chunk once published
 ```
 
-Signaling supports forward and backward expert-major pull-push within one LSA team (one NVLink domain), with
-synchronization inside the communication kernels. Multiple LSA teams return `ncclInvalidUsage` and
-`NCCL_EP_HT_UNFUSED_SYNC=1` returns `ncclInvalidArgument`. Combine also requires `NCCL_EP_COMB_QUANT_NONE` and
-`send_only == 0`.
+Signaling supports expert-major pull-push within one LSA team (one NVLink domain) in either direction, and forward
+only across several LSA teams (a backward signal across teams returns `ncclInvalidUsage`; see the
+[multi-team limits](../397-ht-em-pull-push-multi-team/README.md#limits)), with synchronization inside the
+communication kernels. `NCCL_EP_HT_UNFUSED_SYNC=1` returns `ncclInvalidArgument`. Combine also requires
+`NCCL_EP_COMB_QUANT_NONE` and `send_only == 0`.
 
 ## Dispatch tile readiness
 
