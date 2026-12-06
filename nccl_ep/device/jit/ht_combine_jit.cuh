@@ -585,8 +585,8 @@ inline ncclResult_t launch_combine_push(
     }
     const int chunk_size = ::ht_ep::combine_push_chunk_size(row_int4, requested_int4);
     const int kernel_chunk_size = mxfp8 ? 0 : chunk_size;
-    const bool direct_store =
-        !param.flat && ::ht_ep::combine_push_direct_store(store, param.lsa_team_size, hidden_int4, kernel_chunk_size);
+    const bool direct_store = !param.flat && !mxfp8 &&
+        ::ht_ep::combine_push_direct_store(store, param.lsa_team_size, hidden_int4, kernel_chunk_size, signaled);
     // Lanes per slot: a warp, or a narrower group for a chunk narrower than the row's tile.
     const int lanes = param.flat ? 32 : ::ht_ep::combine_push_group_threads(hidden_int4, kernel_chunk_size, top_k);
     const ::ht_ep::combine_push_launch_shape_t shape = ::ht_ep::combine_push_launch_shape(
