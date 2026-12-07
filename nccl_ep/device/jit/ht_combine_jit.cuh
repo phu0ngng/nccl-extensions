@@ -601,8 +601,11 @@ inline ncclResult_t launch_combine_push(
     const int chunk_size = ::ht_ep::combine_push_chunk_size(row_int4, requested_int4);
     const int kernel_chunk_size = mxfp8 ? 0 : chunk_size;
     // Test only: NCCL_EP_TEST_COMBINE_PUSH_TMA_STORE keeps the TMA store where the push would store directly.
-    // Across LSA teams a row's arrival count follows its TMA store (combine_push_arrival_release).
-    const bool direct_store = !param.flat && num_lsa_teams == 1 &&
+    // Across LSA teams a row's arrival count follows its TMA store (combine_push_arrival_release), except in a
+    // chunk-major signaled push, which queues the counts of rows stored directly (combine_push_arrival_queue_t).
+    const bool team_direct_store =
+        num_lsa_teams == 1 || (signaled && ::ht_ep::combine_push_rail_passes(hidden_int4, kernel_chunk_size) > 1);
+    const bool direct_store = !param.flat && team_direct_store &&
         ::ht_ep::combine_push_direct_store(param.lsa_team_size, hidden_int4, kernel_chunk_size, signaled) &&
         !::nccl_ep::jit::env_flag_enabled("NCCL_EP_TEST_COMBINE_PUSH_TMA_STORE");
     // Lanes per slot: a warp, or a narrower group for a chunk narrower than the row's tile.
@@ -750,9 +753,10 @@ inline ncclResult_t launch_combine_push(
     variant.runtime_key = static_cast<std::uint64_t>(std::hash<std::string>{}(variant_name));
     variant.num_blocks = num_blocks;
     variant.block_dim = block_dim;
-    variant.dynamic_smem_bytes = ring > 0 || rdma_cfg ? static_cast<int>(::ht_ep::combine_push_dynamic_smem_bytes(
-                                                            row_int4, slots, chunk_size, ring))
-                                                      : shape.dynamic_smem_bytes;
+    variant.dynamic_smem_bytes = (ring > 0 || rdma_cfg) && !direct_store
+                                     ? static_cast<int>(::ht_ep::combine_push_dynamic_smem_bytes(
+                                           row_int4, slots, chunk_size, ring))
+                                     : shape.dynamic_smem_bytes;
     variant.nucs = nucs;
     variant.programmatic = signaled || param.use_pdl;
     // A signaled push starts on SMs that a max-shared-memory GEMM just left, and would keep their minimum-L1 split.
@@ -829,8 +833,8 @@ inline ncclResult_t launch_combine_reduce_stage(
     assert(!pdl || !flat);
     // Remote-row arguments of combine_reduce: the kernel parameter's across LSA teams, unused within one.
     const char* remote_args = multi_team ? "tp.my_team, tp.num_lsa_teams, tp.tokens_per_rank, tp.g2s_tokens_per_rank, "
-                                           "reinterpret_cast<const uint8_t*>(tp.g2s_tokens)"
-                                         : "0, 1, 0, 0, nullptr";
+                                           "reinterpret_cast<const uint8_t*>(tp.g2s_tokens), tp.g2s_plane_int4"
+                                         : "0, 1, 0, 0, nullptr, 0";
     const std::string source = [&] {
         std::ostringstream src;
         src << "#include \"device/ht_ep.cuh\"\n"

@@ -583,6 +583,9 @@ int combine_push_tile_bytes(int row_bytes, int chunk_bytes);
 // Most chunks a signaled push combine of rows of row_bytes, in chunks of chunk_bytes, takes at top_k.
 int combine_push_max_signal_chunks(int row_bytes, int chunk_bytes, int top_k);
 
+// Most passes of the RDMA return of a signaled push combine across LSA teams of rows up to row_bytes.
+int combine_push_max_rail_passes(int row_bytes);
+
 // Ordered-pull pool bytes per expert bucket a signaled forward dispatch that builds its maps needs, and the pool cap.
 size_t dispatch_pull_order_bucket_bytes(int lsa_team_size, int tokens_per_rank);
 size_t dispatch_pull_order_pool_cap_bytes();
@@ -675,6 +678,7 @@ struct CombineRemoteRows {
     int num_lsa_teams;
     int tokens_per_rank;     // staging team stride
     int g2s_tokens_per_rank; // g2s_tokens per-team row stride
+    int chunk_int4;          // the signaled push's chunk width in int4 (combine_push_rail_passes); 0 on a plain push
 };
 
 ncclResult_t launch_combine_reduce_stage(

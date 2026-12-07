@@ -1608,13 +1608,14 @@ init_ht_intranode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
     const size_t pull_meta_stride = nccl_ep::align<size_t>(pull_meta_row_bytes, 16);
     size_t pull_meta_aligned = group_pull_count_capable
         ? align_ipc(static_cast<size_t>(ep_group->nRanks) * pull_meta_stride) : 0;
-    // Pull-push across LSA teams (never pull-count capable): this region holds the per-(source team,
-    // chunk) combine row arrival counters instead.
+    // Pull-push across LSA teams (never pull-count capable): this region holds the per-(rail pass, source
+    // team, chunk) combine row arrival counters instead.
     const bool combine_arrival = pull_push && ep_group->rdma_team_size > 1;
     if (combine_arrival) {
         EP_HOST_ASSERT(!group_pull_count_capable && "combine arrival counters reuse the pull-count region");
         pull_meta_aligned = align_ipc(static_cast<size_t>(ep_group->rdma_team_size) *
                                       (ep_group->ht_aligned_max_tokens / ep_group->ht_combine_tokens_per_chunk) *
+                                      nccl_ep::ht::combine_push_max_rail_passes(static_cast<int>(max_token_bytes)) *
                                       sizeof(uint32_t));
     }
 
@@ -9184,6 +9185,7 @@ ncclResult_t ncclEpCombine(
                 remote_rows.num_lsa_teams = group->rdma_team_size;
                 remote_rows.tokens_per_rank = static_cast<int>(group->config.max_dispatch_tokens_per_rank);
                 remote_rows.g2s_tokens_per_rank = group->ht_aligned_max_tokens;
+                remote_rows.chunk_int4 = signal_args.chunk_int4;
             }
             uint32_t* const push_done = signal_args.ready != nullptr ? group->ht_buffers.combine_push_done : nullptr;
             if (push_done != nullptr && group->ht_buffers.combine_push_done_stale) {

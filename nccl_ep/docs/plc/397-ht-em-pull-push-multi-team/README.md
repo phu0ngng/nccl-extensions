@@ -281,7 +281,8 @@ in team A. `r` is `s`'s rail peer in team B.
    rows first. Each such row goes by TMA store over NVLink to `r`'s staging
    (layout below). Once the store completes, lane 0 adds 1 to `r`'s arrival
    counter of `[A, c]`. Own-team rows go straight to their source's
-   staging, as in one team.
+   staging, as in one team. A chunk-major return (below) stores rows
+   directly instead and counts them in batches of 1 to 32 rows per warp.
 2. **Reduce.** `r`'s reducer warps wait until a chunk's counter reaches the
    chunk's expected row count: the number of team B ranks each token hits,
    summed over the chunk's tokens (popcount of `rail_rank_mask`). They sum
@@ -302,6 +303,25 @@ in team A. `r` is `s`'s rail peer in team B.
 The push warps run the tail barrier among themselves once their own rows
 have landed, so they do not wait for the reducer and RDMA warps.
 
+### Signaled combine: chunk-major return
+
+With a `combine_signal`, the push walks the row in `P` hidden chunks, chunk
+`p` once the producer flags it. When the chunks split the row exactly
+(`combine_push_rail_passes`), steps 1 to 3 run once per chunk, a *rail
+pass*: the push counts each row at `[p, A, c]` after its chunk `p`, the
+reducers sum chunk `p` of the rows, and the RDMA warp puts it and signals
+chunk `c` once per rail pass. So the return of chunk `p` overlaps the push
+of chunk `p + 1` and the producer:
+
+```text
+producer:  chunk 0 ready   chunk 1 ready   ...
+push:      push chunk 0    push chunk 1    ...
+rail peer:                 reduce + put 0  reduce + put 1  ...
+```
+
+Otherwise (one chunk, or a partial last chunk) a row counts after its last
+chunk and the return is one rail pass.
+
 ### Staging, RED and returned rows
 
 ```text
@@ -317,11 +337,14 @@ staging of r (expert_input_token), n ranks per team
   ...
   team B, token 0:   ...                       (own-team partials)
   ...
-  arrival counters:  [team][chunk]   uint32, at the end of the mega buffer (single-team pull-count slot)
+  arrival counters:  [rail pass][team][chunk]   uint32, at the end of the mega buffer (single-team pull-count slot)
 
-RED of r:            [remote slot][token]       one reduced row, put source
-returned rows of s:  [remote slot][token]       combine_gin_G2S_tokens
+RED of r:            [remote slot][rail pass][token]   one reduced row slice, put source
+returned rows of s:  [remote slot][rail pass][token]   combine_gin_G2S_tokens
 ```
+
+A rail pass holds `1 / P` of each row, so with one rail pass these are
+whole rows.
 
 A source token hit by ranks `R = 1` and `R = 3` of team B fills two of its
 `n` staging rows at `r`; the reducer sums those two
@@ -338,10 +361,13 @@ dispatch: GIN put + signal (same QP) -> waitSignal -> st.release.sys flag
           -> teammate ld.acquire.sys + fence.proxy.async -> cp.async.bulk read
 
 combine:  TMA store, tma_store_wait_complete, fence.proxy.async.global
+          (chunk-major return: direct stores, __syncwarp, one per lane
+          for a batch of 1 to 32 rows)
           -> red.release.sys.add counter
           -> reducer ld.acquire.sys -> RED stores, named barrier,
              st.release.cta streaming counter
           -> RDMA lane ld.acquire.cta -> GIN put -> chunk-done mbarrier
+             (one rail pass only; the streaming counter covers the puts)
           -> chunk signal (same QP)
           -> s waitSignal (combine_wait_rail_chunk), kernel end
           -> CombineEpilogue reads the returned rows
@@ -373,9 +399,10 @@ round.
   waits for its own signals. When the grids match, both passes share the
   ids and the dispatch round. The wait warp waits on the pass count, then
   stores the dispatch round into the flag.
-- **The combine round** (`combine_expected_gin_flag_val`) counts combine
-  calls. The combine chunk signals and the combine guard hold it; the
-  elected last block bumps it at the tail.
+- **The combine round** (`combine_expected_gin_flag_val`) counts the
+  combine chunk signals: each call adds its rail passes. The combine chunk
+  signals and the combine guard hold it; the elected last block advances
+  it at the tail.
 
 ```text
                signal ids              wait value                   flag value
@@ -436,10 +463,10 @@ combine round N (combine_expected_gin_flag_val)
 | :-- | :-- |
 | Dispatch landing buffer | `[token rows \| top-k weight rows \| scale rows]` per remote team, indexed by source token, read by teammates over NVLink |
 | Dispatch landing flags | `[remote slot, chunk]`, set by the wait warp, polled by teammates |
-| Combine staging (`expert_input_token`) | Own-team and rail-peer partials; `[team, chunk]` arrival counters at the end of the mega buffer (the single-team pull-count region), zeroed once by the init memset |
+| Combine staging (`expert_input_token`) | Own-team and rail-peer partials; `[rail pass, team, chunk]` arrival counters at the end of the mega buffer (the single-team pull-count region), zeroed once by the init memset |
 | Rail rank masks (`rail_rank_mask`, handle) | `[source team, token]` LSA ranks of this team hit by the rail source's token, in the smallest unsigned word that holds the team; written by the scan, read by the reducer |
 | Combine RED | One reduced row per token per team, the RDMA put source |
-| Combine G2S tokens | Rows returned by the rail peers, `[remote slot, token]`, read by `CombineEpilogue` |
+| Combine G2S tokens | Rows returned by the rail peers, `[remote slot, rail pass, token]`, read by `CombineEpilogue` |
 
 ## No EM local-permute or single-team kernel changes
 
@@ -486,9 +513,9 @@ Across teams, a violation returns `ncclInvalidUsage` or
   and no load ring across teams.
 - Dispatch and combine signals are forward only. A combine `tile_cols` is a
   multiple of the push tile, and `NCCL_EP_HT_COMBINE_PUSH_LAST_CHUNK_SMS`
-  does not split the combine. A signaled push releases a row to its rail
-  peer's reducer after its last chunk, so the reduce and RDMA leg across
-  teams do not overlap the producer.
+  does not split the combine. Only chunks that split the row exactly
+  return per rail pass; otherwise a row returns after its last chunk, and
+  the reduce and RDMA leg across teams do not overlap the producer.
 
 Also: up to 36 remote ranks are tested (EP40); the spins have no timeout.
 
