@@ -2718,6 +2718,7 @@ ncclResult_t launch_dispatch_pull(
             launch_param.peer_landing_ptrs[i] = landing->peer_ptrs[i];
         }
         launch_param.rdma = build_dispatch_param_base<uint16_t>(*landing->params);
+        launch_param.row_cursors = landing->row_cursors;
         p.my_rank = my_rank;
     }
     p.num_recv_tokens_dev = num_recv_tokens_dev;

@@ -310,7 +310,7 @@ OVERFLOW_DROP_PULL_COUNT_FILTER="HtOverflowDropTest.DispatchCombineContinueOnOve
 if [[ -z "${TEST_SUITE}" || "${TEST_SUITE}" == "test_ht_signal" ]]; then
     run_suite "test_ht_signal" "EP HT Signal Tests (Pull-Push)"
     NCCL_LSA_TEAM_SIZE=2 NCCL_GIN_TYPE="${NCCL_GIN_TYPE:-3}" \
-        run_suite "test_ht_signal" "EP HT Signal Tests (Two LSA Teams)" 4 "*SignalTeamsTest.*"
+        run_suite "test_ht_signal" "EP HT Signal Tests (Two LSA Teams)" 4 "*SignalTeams*"
 fi
 export NCCL_EP_HT_PULL_PUSH=0
 unset NCCL_LSA_TEAM_SIZE

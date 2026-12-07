@@ -4145,6 +4145,9 @@ struct ncclEpHandle {
             // with flat_route_pack instead. Null unless pull is enabled. Lets pull read the
             // source's topk_weights at the correct position (order-preserving weights).
             int32_t* srcpos_map;
+            // [experts_per_rank] pull-push across LSA teams, expert-major: the signaled forward's next row of each
+            // expert. Null otherwise.
+            int32_t* row_cursors;
             // Pull-count only: the two sync words after own_row are zero (after an update outside graph capture;
             // Import trusts the snapshot).
             bool pull_count_sync_zeroed;
@@ -4408,6 +4411,7 @@ struct HtBlockLayout {
     size_t sz_count_scratch;
     size_t sz_recv_slot_to_src; // pull dispatch only
     size_t sz_srcpos_map;       // pull dispatch only
+    size_t sz_row_cursors;      // pull-push across LSA teams, expert-major only
     size_t sz_pull_count_own_row;     // fused pull-count only
     size_t sz_pull_count_cached_rows; // fused pull-count only
     size_t zero_region, no_memset_region, total;
@@ -4551,6 +4555,9 @@ struct HtBlockLayout {
             (needs_pull_buffers && num_topk > 0)
                 ? align256(max_flat_recv_tokens * num_topk * sizeof(int32_t))
                 : 0;
+        L.sz_row_cursors = needs_pull_buffers && has_expert_major && rdma_team_size > 1
+                               ? align256(static_cast<size_t>(experts_per_rank) * sizeof(int32_t))
+                               : 0;
         // Fused pull-count per-handle scratch: own_row backs dispatch_pull_param_t's own_row
         // input (this rank's count row, staged during UpdateHandle and published to peer
         // inboxes at dispatch); cached_cnt_rows only fills when the caller also requests
@@ -4572,7 +4579,7 @@ struct HtBlockLayout {
                              L.sz_emuf_group_buf + L.sz_emuf_group_count + L.sz_flat2em_slot_map +
                              L.sz_count_scratch + L.sz_recv_slot_to_src +
                              L.sz_pull_count_own_row + L.sz_pull_count_cached_rows +
-                             L.sz_srcpos_map;
+                             L.sz_srcpos_map + L.sz_row_cursors;
         L.total = L.zero_region + L.sz_s2d + L.sz_wire_pos + L.no_memset_region;
         return L;
     }
@@ -5169,6 +5176,8 @@ ht_init_handle(ncclEpHandle_t handle, ncclEpGroup_t ep_group, const ncclEpTensor
     handle->ht.srcpos_map =
         (L.sz_srcpos_map > 0) ? reinterpret_cast<int32_t*>(ptr + offset) : nullptr;
     offset += L.sz_srcpos_map;
+    handle->ht.row_cursors = (L.sz_row_cursors > 0) ? reinterpret_cast<int32_t*>(ptr + offset) : nullptr;
+    offset += L.sz_row_cursors;
     // Pull-count reuses dispatch_push_count.own_row/cached_cnt_rows/fused_meta_dispatch (see
     // struct docstring); EM local-permute already assigned them via ht_assign_count_scratch
     // above, so only touch them here when pull-count is the one that sized this region.
@@ -6580,6 +6589,7 @@ static ncclResult_t setup_pull_landing(
     landing->sf_bytes_per_token = sf_bytes_per_token;
     landing->forward_dispatch = forward_dispatch;
     landing->token_dtype = token_dtype;
+    landing->row_cursors = handle->ht.row_cursors;
     return ncclSuccess;
 }
 
