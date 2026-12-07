@@ -148,8 +148,8 @@ Count mode is the default for eligible handles. Whether ranks exchange counts in
 3. **Publish.** After storing a row, the warp fences and counts it toward its tile. Each warp publishes its first
    few pulled tokens at once, so the first tiles do not wait for a full batch.
 
-A signaled forward dispatch whose block-local chunk pool would need more than 16 KB of shared memory for one bucket
-returns `ncclInvalidArgument`.
+A signaled forward dispatch that builds its maps returns `ncclInvalidArgument` when one bucket's pool bits for the
+launch's chunks, `ceil(lsa_team_size * ceil(max_dispatch_tokens_per_rank / 32) / 32) * 4` bytes, exceed 16 KB.
 
 ```text
 slot 4 routes to experts 0 and 1
