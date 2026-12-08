@@ -488,6 +488,7 @@ struct PullRemoteLanding {
     int sf_bytes_per_token;
     bool forward_dispatch;
     ncclDataType_t token_dtype;
+    int32_t* row_cursors; // [experts_per_rank] the handle's signaled-forward next row of each expert
 };
 
 // Pull EM dispatch (MNNVL): each receiver reads its source rows and topk weights

@@ -1350,6 +1350,71 @@ TEST_P(SignalTeamsTest, UnsupportedRejected) {
 
 INSTANTIATE_TEST_SUITE_P(Scales, SignalTeamsTest, ::testing::Bool());
 
+// Across LSA teams, a receive budget below the local expert count at alignment 1: two signaled forwards each write the
+// plain forward's rows and flag every row. Each token hits one expert on each of four ranks, so an expert holds no row,
+// one own-team row or one landed row.
+TEST(SignalTeamsBudgetTest, BudgetBelowLocalExperts) {
+    constexpr int kExperts = 16;  // per rank
+    constexpr int kTokens = 2;    // per rank
+    constexpr int kHits = 4;      // top-k
+    constexpr int kRows = kTokens * kHits;
+    constexpr int kElems = 512;
+    if (!ht_pull_push_active() || env_flag_active("NCCL_EP_HT_UNFUSED_SYNC") ||
+        ncclTeamLsa(g_comm).nRanks == g_nranks || g_nranks < kHits || g_nranks * kTokens > kExperts) {
+        GTEST_SKIP() << "requires pull-push, fused sync, several LSA teams and 4 to 8 ranks";
+    }
+    ncclEpGroupConfig_t gcfg = group_config(kElems * sizeof(nv_bfloat16));
+    gcfg.num_experts = kExperts * g_nranks;
+    gcfg.max_dispatch_tokens_per_rank = kTokens;
+    gcfg.max_recv_tokens_per_rank = kRows;
+    ncclEpGroup_t group = nullptr;
+    NCCL_ASSERT(ncclEpCreateGroup(&group, g_comm, &gcfg));
+    DeviceBuffers mem;
+    ncclEpTensor_t* topk = mem.upload_topk(kTokens, kHits, [](int i) -> int64_t {
+        const int rank = (g_rank + i % kHits) % g_nranks;
+        return rank * kExperts + g_rank * kTokens + i / kHits;
+    });
+    ncclEpHandleConfig_t hcfg = NCCL_EP_HANDLE_CONFIG_INIT;
+    hcfg.dispatch_output_per_expert_alignment = 1;
+    ncclEpHandle_t handle = nullptr;
+    NCCL_ASSERT(ncclEpCreateHandle(&handle, group, NCCL_EP_LAYOUT_EXPERT_MAJOR, topk, nullptr, &hcfg, g_stream));
+    std::vector<nv_bfloat16> tok(kTokens * kElems);
+    std::vector<float> w(kTokens * kHits);
+    for (size_t i = 0; i < tok.size(); ++i) {
+        tok[i] = __float2bfloat16(g_rank * kTokens + i / kElems + 1 + (i % 64) * 0.125f);
+    }
+    for (size_t i = 0; i < w.size(); ++i) {
+        w[i] = 0.125f * static_cast<float>(g_rank * w.size() + i + 1);
+    }
+    ncclEpDispatchInputs_t in = NCCL_EP_DISPATCH_INPUTS_INIT;
+    in.tokens = mem.upload(ncclBfloat16, kTokens, kElems, tok);
+    in.topk_weights = mem.upload(ncclFloat32, kTokens, kHits, w);
+    ncclEpDispatchOutputs_t ref = NCCL_EP_DISPATCH_OUTPUTS_INIT, out = NCCL_EP_DISPATCH_OUTPUTS_INIT;
+    for (ncclEpDispatchOutputs_t* o : {&ref, &out}) {
+        o->tokens = mem.buffer(ncclBfloat16, kRows, kElems, 0);
+        o->topk_weights = mem.buffer(ncclFloat32, kRows, 0, 0);
+    }
+    ncclEpSignal_t sig = NCCL_EP_SIGNAL_INIT;
+    sig.tile_rows = 1;
+    sig.signal = mem.buffer(ncclInt32, kRows, 0, 0xFF);
+    NCCL_ASSERT(ncclEpDispatch(handle, &in, &ref, nullptr, nullptr, g_stream));
+    NCCL_ASSERT(ncclEpComplete(handle, nullptr, g_stream));
+    out.dispatch_signal = &sig;
+    for (int call = 0; call < 2; ++call) {
+        poison(out.tokens, 0xAB);
+        poison(out.topk_weights, 0xAB);
+        poison(sig.signal, 0xFF);
+        NCCL_ASSERT(ncclEpDispatch(handle, &in, &out, nullptr, nullptr, g_stream));
+        NCCL_ASSERT(ncclEpComplete(handle, nullptr, g_stream));
+        CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+        const std::string what = "signaled forward " + std::to_string(call);
+        expect_flags(sig, kRows, what);
+        expect_same_rows(out, ref, kRows, 0, what);
+    }
+    NCCL_ASSERT(ncclEpHandleDestroy(handle));
+    NCCL_ASSERT(ncclEpGroupDestroy(group));
+}
+
 int main(int argc, char* argv[]) {
     if (!ep_bootstrap(argc, argv, "te_ep_ht_signal_uid")) {
         return 0;

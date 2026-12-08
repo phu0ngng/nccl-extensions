@@ -5951,6 +5951,7 @@ struct pull_rdma_roles {
     using param_t = dispatch_kernel_param_base_t<uint16_t>;
     static constexpr int kWarps = kPullRdmaWarps;
     static constexpr int kRemoteRanks = (LSA_TEAMS - 1) * LSA_TEAM_SZ;
+    static constexpr bool kForward = FORWARD_DISPATCH;
     static constexpr int kMaxChunks = MAX_TOKENS_PER_RANK / TOKENS_PER_CHUNK;
     static constexpr int kChannels = SEND_BLOCKS * kPullRdmaSendWarps;
     static constexpr bool kTokenOrderedTail =
@@ -6116,6 +6117,7 @@ struct pull_rdma_roles {
 struct pull_rdma_none {
     static constexpr int kWarps = 0;
     static constexpr int kRemoteRanks = 0;
+    static constexpr bool kForward = false;
 };
 
 template < // This type represent intra-LSA reduction warp group.
@@ -7709,6 +7711,21 @@ __device__ __forceinline__ int2 pull_src_slot_range(
     return make_int2(first, pull_first_slot_from(recv_slot_to_src, num_recv, g_end) - first);
 }
 
+// Local expert whose rows hold em_slot: the last of experts_per_rank zones with offsets[e] <= em_slot.
+__device__ __forceinline__ int em_expert_of(const int64_t* offsets, int experts_per_rank, int64_t em_slot) {
+    int lo = 0;
+    int hi = experts_per_rank - 1;
+    while (lo < hi) {
+        const int mid = (lo + hi + 1) / 2;
+        if (offsets[mid] <= em_slot) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return lo;
+}
+
 // Process the indices (recv slots or pass rows) [first, first + count) (mod num_recv), one contiguous run per warp,
 // starting at this rank's share so LSA peers are not read in lockstep.
 template <class ProcessSlot>
@@ -8086,6 +8103,7 @@ struct dispatch_pull_teams_param_t {
     dispatch_pull_param_t pull;
     const uint8_t* peer_landing_ptrs[kPullMaxLsaRanks]; // [lsa_team_size] landing window bases (NVLink)
     dispatch_kernel_param_base_t<uint16_t> rdma;
+    int32_t* row_cursors; // [experts_per_rank] signaled forward: each expert's next row
 };
 
 // Zero-fill the per-expert pad rows (disjoint from real slots) that the pull warps skip. One warp
@@ -9213,7 +9231,16 @@ __device__ __forceinline__ void dispatch_pull(
             for (int base = 0; base < top_k; base += 32) {
                 const int k = base + lane;
                 // MAP warps can write these rows during this kernel.
-                const int32_t es = (k < top_k) ? slot_row[k] : -1;
+                int32_t es = (k < top_k) ? slot_row[k] : -1;
+                // Signaled across LSA teams: a pulled row takes its expert's next row, so rows fill each expert's
+                // tiles in pull order, the own team's rows first.
+                if constexpr (kSignal && RdmaRoles::kForward && RdmaRoles::kRemoteRanks > 0) {
+                    if (es >= 0) {
+                        const int e = em_expert_of(expert_token_offsets, experts_per_rank, es);
+                        es = static_cast<int32_t>(expert_token_offsets[e]) + atomicAdd(&tp->row_cursors[e], 1);
+                        flat2em_slot_map[static_cast<size_t>(token) * top_k + k] = es;
+                    }
+                }
                 const bool keep = (es >= 0);
                 if (keep) {
                     // Per-slot capacity backstop (mirror of local_permute_dup).
@@ -9293,6 +9320,12 @@ __device__ __forceinline__ void dispatch_pull(
                                   static_cast<int>(expert_token_offsets[experts_per_rank]));
             }
             sig.clear_tile_counters(max_recv_tokens_per_rank);
+            // Across LSA teams, zero the pulled-row cursors.
+            if constexpr (RdmaRoles::kForward && RdmaRoles::kRemoteRanks > 0) {
+                for (int e = threadIdx.x; blockIdx.x == 0 && e < experts_per_rank; e += blockDim.x) {
+                    tp->row_cursors[e] = 0;
+                }
+            }
             sig.arrive_row_map();
             lsa_grid_head_gate(dcomm, head_sync_flag);
             sig.wait_row_map();
