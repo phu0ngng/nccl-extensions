@@ -722,12 +722,14 @@ writes a row split into several chunks (`NCCL_EP_HT_COMBINE_PUSH_CHUNK_SIZE`)
 to the peer. Set it before group creation to `AUTO` (default), `TMA`, or
 `DIRECT`, case-insensitively; invalid values warn and use `AUTO`. `AUTO` is
 chosen by the library and may change between releases; it currently stores
-directly in LSA teams of fewer than 8 ranks on Blackwell (SM100, SM103) and
-Rubin (SM107), and uses the TMA store on other GPUs. `TMA` stages each chunk in shared
+directly in LSA teams of fewer than 8 ranks, and every row of a signaled combine
+in a team of any size, on Blackwell (SM100, SM103) and Rubin (SM107), and uses
+the TMA store on other GPUs. `TMA` stages each chunk in shared
 memory and sends it with a TMA store. `DIRECT` stores each chunk to the peer
 without the shared-memory buffer, in a team of any size. Flat layout, MXFP8
-combine, single-chunk rows and pushes across LSA teams use the TMA store under
-every setting, without an error.
+combine, unsignaled single-chunk rows and pushes across LSA teams use the TMA
+store under every setting, without an error, except a signaled push across LSA
+teams in several chunks that split the row exactly, which follows the setting.
 
 ### Eager mode
 

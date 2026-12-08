@@ -88,7 +88,7 @@ $(DST_DIR)/test_ht_compact_prob.o: $(NCCL_EP_SRCDIR)/device/ht_ep_adapter.cuh $(
 # The GIN signal layout helpers are __host__ __device__; the test runs them on the host only.
 $(DST_DIR)/test_ht_gin_signal_layout.o: $(NCCL_EP_SRCDIR)/device/ht/ht_gin_signal_layout.cuh
 
-$(DST_DIR)/test_ht_signal.o: $(NCCL_EP_SRCDIR)/device/device_primitives.cuh
+$(DST_DIR)/test_ht_signal.o: $(NCCL_EP_SRCDIR)/device/device_primitives.cuh $(NCCL_EP_SRCDIR)/device/ht_ep_configs.cuh
 
 # This test also probes the private TMA setup helper used by group creation.
 $(DST_DIR)/test_ht_dispatch_async: NVLDFLAGS := $(NCCL_EP_LIBDIR)/libnccl_ep.a $(filter-out -lnccl_ep,$(NVLDFLAGS))

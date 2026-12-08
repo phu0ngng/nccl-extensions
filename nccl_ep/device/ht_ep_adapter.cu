@@ -2808,6 +2808,11 @@ int combine_push_max_signal_chunks(int row_bytes, int chunk_bytes, int top_k) {
     return ::ht_ep::combine_push_max_signal_chunks(lanes, top_k);
 }
 
+int combine_push_max_rail_passes(int row_bytes) {
+    // A chunk spans whole tiles, so a row has at most one pass per tile.
+    return ::ht_ep::combine_push_ntiles(nccl_ep::ceil_div(row_bytes, 16));
+}
+
 size_t dispatch_pull_order_bucket_bytes(int lsa_team_size, int tokens_per_rank) {
     return ::ht_ep::pull_order_bucket_bytes(lsa_team_size, tokens_per_rank);
 }
@@ -3076,6 +3081,8 @@ ncclResult_t launch_combine_reduce_stage(
         launch_param.tokens_per_rank = remote->tokens_per_rank;
         launch_param.g2s_tokens_per_rank = remote->g2s_tokens_per_rank;
         launch_param.g2s_tokens = remote->g2s_tokens;
+        launch_param.g2s_plane_int4 =
+            row_bytes / 16 / ::ht_ep::combine_push_rail_passes(row_bytes / 16, remote->chunk_int4);
     }
 
     return ::nccl_ep::ht::jit::launch_combine_reduce_stage(

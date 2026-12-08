@@ -8,6 +8,7 @@
 #include "test_common.h"
 #include "../nccl_ep_test_internal.h"
 #include "device/device_primitives.cuh"
+#include "device/ht_ep_configs.cuh"
 #include <cuda/ptx>
 #include <algorithm>
 #include <cstdint>
@@ -1270,8 +1271,9 @@ protected:
 
 // The signaled forward writes the plain one's rows, weights and scales and flags every tile, and the consumer sees each
 // tile's final rows once flagged. Its rows, through the routing map it rewrote, combine to the plain forward's result
-// bitwise. The signaled forward combine equals the plain one bitwise, in one-tile chunks and in one chunk, published
-// before the push or during it with the last rank late, and does not split.
+// bitwise. The signaled forward combine equals the plain one bitwise, in one-tile chunks, in three-tile chunks with a
+// partial last chunk and in one chunk, published before the push or during it with the last rank late, and does not
+// split. Chunks that split the row exactly store rows directly, and by TMA under the TMA store mode.
 TEST_P(SignalTeamsTest, MatchesPlain) {
     const unsigned int rows = forward(handle_, ref_, nullptr);
     rows_ = rows;
@@ -1305,7 +1307,18 @@ TEST_P(SignalTeamsTest, MatchesPlain) {
     ref_.tokens = out_.tokens;
     expect_same_bytes(combine(nullptr, false), plain, c_.hidden * sizeof(nv_bfloat16), "combine of the forward rows");
     ref_.tokens = plain_rows;
-    for (const int tile_cols : {kPushTileElems, kSigHidden}) {
+    const int group_store = ncclEpGroup_test_getCombinePushStore(group_);
+    const int tma = static_cast<int>(nccl_ep::CombinePushStore::kTma);
+    struct Pass {
+        int tile_cols;
+        bool tma_store;  // the TMA store mode; false: the group's
+    };
+    for (const Pass& pass : {Pass{kPushTileElems, false}, Pass{3 * kPushTileElems, false}, Pass{kSigHidden, false},
+                             Pass{kPushTileElems, true}}) {
+        const int tile_cols = pass.tile_cols;
+        const int pass_store = pass.tma_store ? tma : group_store;
+        NCCL_ASSERT(ncclEpGroup_test_setCombinePushStore(group_, pass_store));
+        const std::string store = pass.tma_store ? ", TMA store" : "";
         const int chunks = nccl_ep::ceil_div(c_.hidden, tile_cols);
         const ncclEpSignal_t sig = make_signal(chunks, tile_cols);
         uint32_t before[4] = {};
@@ -1316,15 +1329,21 @@ TEST_P(SignalTeamsTest, MatchesPlain) {
             late_chunk_ = done ? -1 : chunks - 1;
             ASSERT_NO_FATAL_FAILURE(expect_signaled_matches(
                 sig, false, base,
-                "tile_cols " + std::to_string(tile_cols) + (done ? ", published before" : ", published during")));
+                "tile_cols " + std::to_string(tile_cols) + store +
+                    (done ? ", published before" : ", published during")));
         }
         producer_done_ = false;
         late_chunk_ = -1;
+        bool direct = false;
+        ncclEpGroup_test_getLastCombinePushLaunch(group_, nullptr, nullptr, nullptr, &direct);
+        EXPECT_EQ(direct, chunks > 1 && c_.hidden % tile_cols == 0 && pass_store != tma)
+            << "tile_cols " << tile_cols << store;
         uint32_t words[4] = {};
         NCCL_ASSERT(ncclEpGroup_test_getCombinePushDone(group_, words));
-        EXPECT_EQ(words[1], words[0]) << "tile_cols " << tile_cols;
-        EXPECT_EQ(words[2], before[2]) << "split, tile_cols " << tile_cols;
+        EXPECT_EQ(words[1], words[0]) << "tile_cols " << tile_cols << store;
+        EXPECT_EQ(words[2], before[2]) << "split, tile_cols " << tile_cols << store;
     }
+    NCCL_ASSERT(ncclEpGroup_test_setCombinePushStore(group_, group_store));
 }
 
 // A signaled backward dispatch and combine return ncclInvalidUsage, even with a combine tile_cols below the push tile,
