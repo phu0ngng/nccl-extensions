@@ -298,6 +298,28 @@ __device__ __forceinline__ void extract_lsa_ranks_meta(
 }
 
 
+// Warp-cooperative sum of published block states: `prefix` over slots [0, prefix_count) and
+// `total` over [0, count), slot j at base[j * stride]. Spins until each slot holds PRIV_SUM.
+__device__ __forceinline__ void warp_sum_block_states(
+    const tmp_state_t* base, int stride, int prefix_count, int count, int lane_id,
+    int32_t& prefix, int32_t& total) {
+    int32_t lane_prefix = 0;
+    int32_t lane_total = 0;
+    for (int j = lane_id; j < count; j += WARP_SIZE) {
+        tmp_state_t data{EMPTY, 0};
+        do {
+            uint64_t bits = nccl_ep::ld_relaxed_gpu_global(reinterpret_cast<const uint64_t*>(base + j * stride));
+            data = *reinterpret_cast<tmp_state_t*>(&bits);
+        } while (data.state != PRIV_SUM);
+        if (j < prefix_count) {
+            lane_prefix += data.value;
+        }
+        lane_total += data.value;
+    }
+    prefix = __reduce_add_sync(~0u, lane_prefix);
+    total = __reduce_add_sync(~0u, lane_total);
+}
+
 // Inter-block prefix scan for ranks
 template <int NUM_THREADS_PER_BLOCK, int NUM_OF_WARPS_PER_BLOCK, int LSA_TEAM_SIZE>
 __device__ __forceinline__ void
@@ -316,22 +338,17 @@ cross_block_prefix_scan_ranks(scan_flat_smem_t& smem, tmp_state_t* tmp, int bloc
         nccl_ep::st_relaxed_gpu_global(reinterpret_cast<uint64_t*>(&tmp[block_id * LSA_TEAM_SIZE + i]), data);
     }
 
-    // Traverse LSA team ranks (assigned to threads). For each rank, scan through all blocks
-    // and accumulate the per-rank block sums.
+    // One warp per rank: lanes read the predecessor blocks' sums in parallel.
     //   * wait on the `PRIV_SUM` signal to ensure block arrival
-    //   * Calculate the per-rank block prefix by adding the accumulated block sums
-    for (int i = threadIdx.x; i < LSA_TEAM_SIZE; i += NUM_THREADS_PER_BLOCK) {
-        int32_t previous_block_sum_for_current_rank = 0;
-        for (int j = 0; j < block_id; j++) {
-            tmp_state_t tmp_data{EMPTY, 0};
-            tmp_state_t* tmp_src = &tmp[j * LSA_TEAM_SIZE + i];
-            do {
-                uint64_t data = nccl_ep::ld_relaxed_gpu_global(reinterpret_cast<const uint64_t*>(tmp_src));
-                tmp_data = *reinterpret_cast<tmp_state_t*>(&data);
-            } while (tmp_data.state != PRIV_SUM);
-            previous_block_sum_for_current_rank += tmp_data.value;
+    //   * the per-rank block prefix is the sum of the predecessor block sums
+    const int warp_id = threadIdx.x / WARP_SIZE;
+    const int lane_id = threadIdx.x % WARP_SIZE;
+    for (int i = warp_id; i < LSA_TEAM_SIZE; i += NUM_OF_WARPS_PER_BLOCK) {
+        int32_t prefix, total;
+        warp_sum_block_states(&tmp[i], LSA_TEAM_SIZE, block_id, block_id, lane_id, prefix, total);
+        if (lane_id == 0) {
+            smem.block_prefix[i] = prefix;
         }
-        smem.block_prefix[i] = previous_block_sum_for_current_rank;
     }
 }
 
@@ -878,26 +895,19 @@ __device__ __forceinline__ void cross_block_prefix_scan_experts(
             reinterpret_cast<uint64_t*>(&expert_scan_tmp[block_id * experts_per_rank + e]), bits);
     }
 
-    // Traverse local rank's experts (assigned to threads). For each local expert, scan through all blocks
-    // and accumulate the per-expert block sums.
+    // One warp per expert: lanes read all blocks' sums in parallel.
     //   * wait on the `PRIV_SUM` signal to ensure block arrival
-    //   * Calculate the per-expert block prefix by adding the accumulated block sums
-    //   * Calculate the grand total across ALL blocks by summing the accumulated block sums
-    for (int e = threadIdx.x; e < experts_per_rank; e += NUM_THREADS_PER_BLOCK) {
-        int32_t prefix = 0;
-        int32_t total = 0;
-        for (int b = 0; b < NUM_OF_BLOCKS; b++) {
-            tmp_state_t data{EMPTY, 0};
-            tmp_state_t* src = &expert_scan_tmp[b * experts_per_rank + e];
-            do {
-                uint64_t bits = nccl_ep::ld_relaxed_gpu_global(reinterpret_cast<const uint64_t*>(src));
-                data = *reinterpret_cast<tmp_state_t*>(&bits);
-            } while (data.state != PRIV_SUM);
-            if (b < block_id) prefix += data.value;
-            total += data.value;
+    //   * the block prefix sums predecessor blocks; the grand total sums all blocks
+    const int warp_id = threadIdx.x / WARP_SIZE;
+    const int lane_id = threadIdx.x % WARP_SIZE;
+    for (int e = warp_id; e < experts_per_rank; e += NUM_OF_WARPS_PER_BLOCK) {
+        int32_t prefix, total;
+        warp_sum_block_states(
+            &expert_scan_tmp[e], experts_per_rank, block_id, NUM_OF_BLOCKS, lane_id, prefix, total);
+        if (lane_id == 0) {
+            smem.expert_block_prefix[e] = prefix;
+            smem.expert_total[e] = total;
         }
-        smem.expert_block_prefix[e] = prefix;
-        smem.expert_total[e] = total;
     }
 }
 
