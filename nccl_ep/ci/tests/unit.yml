@@ -344,8 +344,9 @@ tests:
           NCCL_EP_HT_AG_SCAN_MODE: "1"
           NCCL_EP_HT_COMBINE_PUSH_LAST_CHUNK_SMS: "1"
       - name_suffix: two_lsa_teams
-        args_append: "--gtest_filter=SignalLsaTeamTest.*"
+        args_append: "--gtest_filter=*SignalTeams*"
         env:
+          NCCL_EP_HT_PULL_PUSH: "1"
           NCCL_LSA_TEAM_SIZE: "2"
           NCCL_GIN_TYPE: "3"
 
