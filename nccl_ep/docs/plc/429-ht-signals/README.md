@@ -65,10 +65,11 @@ FC2: write a column chunk for every row, fence, publish combine_signal[chunk]
 ncclEpCombine(..., inputs.combine_signal)      -> pushes each chunk once published
 ```
 
-Signaling supports forward and backward expert-major pull-push within one LSA team (one NVLink domain), with
-synchronization inside the communication kernels. Multiple LSA teams return `ncclInvalidUsage` and
-`NCCL_EP_HT_UNFUSED_SYNC=1` returns `ncclInvalidArgument`. Combine also requires `NCCL_EP_COMB_QUANT_NONE` and
-`send_only == 0`.
+Signaling supports expert-major pull-push within one LSA team (one NVLink domain) in either direction, and forward
+only across several LSA teams (a backward signal across teams returns `ncclInvalidUsage`; see the
+[multi-team limits](../397-ht-em-pull-push-multi-team/README.md#limits)), with synchronization inside the
+communication kernels. `NCCL_EP_HT_UNFUSED_SYNC=1` returns `ncclInvalidArgument`. Combine also requires
+`NCCL_EP_COMB_QUANT_NONE` and `send_only == 0`.
 
 ## Dispatch tile readiness
 
@@ -185,10 +186,11 @@ reduce        | wait| wait| wait| rows|   resident from push entry (PDL)
 Push of chunk 0 hides under FC2's chunk 1. The last chunk's push, the barrier and the reduce stay exposed.
 
 Unless it splits (see **Split** below), signaled combine runs one push for all chunks and one reduction for whole rows.
-A push warp acquires the chunk flag, reads those columns with coherent loads, and writes them to peer staging. A block
-that finds all flags ready can push a whole row at a time. The push triggers the reduction at entry, so reduction blocks
-can start while the push is active. The diagram below shows what they must wait for when FC2 precedes combine on the
-same stream.
+Within one LSA team, a push warp acquires the chunk flag, reads those columns with coherent loads, and writes them to
+peer staging. A block that finds all flags ready can push a whole row at a time. Across teams, see the
+[chunk-major return](../397-ht-em-pull-push-multi-team/README.md#signaled-combine-chunk-major-return). The push
+triggers the reduction at entry, so reduction blocks can start while the push is active. The diagram below shows what
+they must wait for when FC2 precedes combine on the same stream.
 
 ```text
 FC2 chunk flags --> push warps --> tail barrier ---> token blocks: acquire completion,

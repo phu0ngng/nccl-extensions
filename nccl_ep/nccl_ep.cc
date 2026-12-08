@@ -1794,8 +1794,7 @@ init_ht_intranode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
 
     // Groups a dispatch signal is admissible in (requireDispatchSignalSupported).
     const bool group_dispatch_signal_admissible =
-        ht_pull_enabled(ep_group, NCCL_EP_LAYOUT_EXPERT_MAJOR) && !is_internode_available(ep_group) &&
-        !nccl_ep_env_flag_on(ep_group->env.ht_unfused_sync);
+        ht_pull_enabled(ep_group, NCCL_EP_LAYOUT_EXPERT_MAJOR) && !nccl_ep_env_flag_on(ep_group->env.ht_unfused_sync);
 
     // Pull-count map-build cursors (per-rank recv + per-expert EM); zeroed per dispatch.
     // +1 trailing int: DROP-mode phantom-row fixup's grid arrival counter (mirrors
@@ -6420,7 +6419,7 @@ static ncclResult_t launch_ll_with_weight_type(
     }
 }
 
-// The signals need one NVLink domain: signals across LSA teams are not supported.
+// Signals across LSA teams cover the forward pass only.
 static ncclResult_t requireSignalSingleLsaTeam(ncclEpGroup_t group, const char* call, const char* signal) {
     if (!is_internode_available(group)) {
         return ncclSuccess;
@@ -6430,12 +6429,13 @@ static ncclResult_t requireSignalSingleLsaTeam(ncclEpGroup_t group, const char* 
     return ncclInvalidUsage;
 }
 
-// Admissibility of a dispatch_signal request, checked before any kernel: HT expert-major pull on one LSA team, not
-// under NCCL_EP_HT_UNFUSED_SYNC. Resolution of the tile size and tensor is separate (resolveDispatchSignal).
+// Admissibility of a dispatch_signal request, checked before any kernel: HT expert-major pull, forward only across
+// LSA teams, not under NCCL_EP_HT_UNFUSED_SYNC. Resolution of the tile size and tensor is separate
+// (resolveDispatchSignal).
 static ncclResult_t requireDispatchSignalSupported(
     ncclEpGroup_t group, ncclEpHandle_t handle, ncclEpPassDir_t pass_direction) {
-    if (group->config.algorithm == NCCL_EP_ALGO_HIGH_THROUGHPUT) {
-        NCCLCHECK(requireSignalSingleLsaTeam(group, "ncclEpDispatch", "outputs->dispatch_signal"));
+    if (group->config.algorithm == NCCL_EP_ALGO_HIGH_THROUGHPUT && pass_direction != NCCL_EP_FWD_PASS) {
+        NCCLCHECK(requireSignalSingleLsaTeam(group, "ncclEpDispatch", "a backward outputs->dispatch_signal"));
     }
     if (!(group->config.algorithm == NCCL_EP_ALGO_HIGH_THROUGHPUT && ht_pull_enabled(group, handle) &&
           handle->layout == NCCL_EP_LAYOUT_EXPERT_MAJOR)) {
@@ -8466,6 +8466,7 @@ static ncclResult_t resolveCombineSignal(
     const ncclEpCombineInputs_t* inputs,
     ncclEpCombQuant_t quantization_recipe,
     unsigned int send_only,
+    ncclEpPassDir_t pass_direction,
     CombineSignalArgs& signal_args) {
     const ncclEpSignal_t* combine_signal = inputs->combine_signal;
     if (combine_signal == nullptr) {
@@ -8478,7 +8479,9 @@ static ncclResult_t resolveCombineSignal(
     if (group->config.algorithm != NCCL_EP_ALGO_HIGH_THROUGHPUT) {
         return combineSignalFail("requires NCCL_EP_ALGO_HIGH_THROUGHPUT");
     }
-    NCCLCHECK(requireSignalSingleLsaTeam(group, "ncclEpCombine", "combine_signal"));
+    if (pass_direction != NCCL_EP_FWD_PASS) {
+        NCCLCHECK(requireSignalSingleLsaTeam(group, "ncclEpCombine", "a backward combine_signal"));
+    }
     if (handle->layout != NCCL_EP_LAYOUT_EXPERT_MAJOR || !ht_comb_push_enabled(group, handle)) {
         return combineSignalFail("requires the HT pull-push flow (ncclEpGroupConfig_t::ht_flow) and the expert-major "
                                  "layout");
@@ -8535,6 +8538,15 @@ static ncclResult_t resolveCombineSignal(
     const int row_elems = nccl_ep::ceil_div(static_cast<int>(x->sizes[1]), tile_elems) * tile_elems;
     signal_args.chunk_int4 = std::min(signal.tile_cols, row_elems) * elem_bytes / 16;
     signal_args.num_chunks = num_chunks;
+    // Across LSA teams a warp pushes every chunk of its rows (combine_push_order_t), so a chunk spans whole tiles.
+    const int row_tile_elems = nccl_ep::ht::combine_push_tile_bytes(row_bytes, 0) / elem_bytes;
+    if (is_internode_available(group) && tile_elems != row_tile_elems) {
+        fprintf(stderr,
+                "ncclEpCombine: combine_signal across LSA teams needs tile_cols to be a multiple of the %d-element "
+                "push tile (got %d)\n",
+                row_tile_elems, signal.tile_cols);
+        return ncclInvalidArgument;
+    }
     return ncclSuccess;
 }
 
@@ -8615,7 +8627,7 @@ ncclResult_t ncclEpCombine(
     }
 
     CombineSignalArgs signal_args;
-    NCCLCHECK(resolveCombineSignal(handle, inputs, quantization_recipe, send_only, signal_args));
+    NCCLCHECK(resolveCombineSignal(handle, inputs, quantization_recipe, send_only, pass_direction, signal_args));
 
     if (handle->group->config.algorithm == NCCL_EP_ALGO_LOW_LATENCY) {
         // Find and validate input tensors
@@ -9243,8 +9255,10 @@ ncclResult_t ncclEpCombine(
             // Split, only with NCCL_EP_HT_COMBINE_PUSH_LAST_CHUNK_SMS set: the push of the last chunk and the reduce of
             // the other chunks run together once the push of the other chunks has passed its LSA tail barrier; the
             // reduce of the last chunk then waits on push_done. A split runs one more LSA barrier, so group creation
-            // requires it to take effect on every rank or on none.
-            const bool split = push_done != nullptr && signal_args.num_chunks > 1 && group->ht_push_last_chunk_sms != 0;
+            // requires it to take effect on every rank or on none. Across LSA teams the push returns the rail rows in
+            // its own launch, so the combine does not split there.
+            const bool split = push_done != nullptr && signal_args.num_chunks > 1 &&
+                               group->ht_push_last_chunk_sms != 0 && is_lsa_only;
             int last_col_int4 = 0;
             // The last chunk's reduce grid; see NCCL_EP_HT_COMBINE_REDUCE_LAST_CHUNK_SMS.
             const unsigned int last_reduce_sms =

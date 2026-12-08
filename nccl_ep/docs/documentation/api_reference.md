@@ -441,8 +441,9 @@ output tiles before the dispatch ends. `nullptr` keeps the unsignaled path. Both
 **Requirements**
 
 - HT expert-major pull dispatch: the pull/push flow (`ncclEpGroupConfig_t::ht_flow`, or AUTO or
-  `NCCL_EP_HT_PULL_PUSH=1` selecting it) within one LSA team, in either pass direction. A group of several LSA teams
-  returns `ncclInvalidUsage`; any other unsupported group returns `ncclInvalidArgument`.
+  `NCCL_EP_HT_PULL_PUSH=1` selecting it), in either pass direction within one LSA team and forward across several. A
+  backward dispatch across several LSA teams returns `ncclInvalidUsage`; any other unsupported group returns
+  `ncclInvalidArgument`.
 - A handle created with a per-expert alignment that `tile_rows` divides.
 - Fused sync: `NCCL_EP_HT_UNFUSED_SYNC` is not supported; a signaled dispatch there returns `ncclInvalidArgument`.
 - A forward dispatch that builds its maps (pull-count): `ceil(lsa_team_size * ceil(max_dispatch_tokens_per_rank / 32) /
@@ -555,11 +556,13 @@ example the FC2 GEMM). `nullptr` keeps the unsignaled path.
 
 **Requirements**
 
-- HT expert-major push combine: the pull/push flow, as for the dispatch signal, within one LSA team. A group of
-  several LSA teams returns `ncclInvalidUsage`; any other unsupported call returns `ncclInvalidArgument`.
+- HT expert-major push combine: the pull/push flow, as for the dispatch signal. Across several LSA teams the combine
+  is forward only (the backward returns `ncclInvalidUsage`), `tile_cols` is a multiple of the push tile, and
+  `NCCL_EP_HT_COMBINE_PUSH_LAST_CHUNK_SMS` does not split it. Any other unsupported call returns `ncclInvalidArgument`.
 - `NCCL_EP_COMB_QUANT_NONE`, `send_only == 0`, and no `NCCL_EP_HT_UNFUSED_SYNC`.
 - A 2D `inputs.tokens` whose rows are a multiple of 16 bytes.
-- Fixed or eager receive sizing, `NCCL_EP_OVERFLOW_DROP` and backward combine are supported.
+- Fixed or eager receive sizing is supported; within one LSA team so are `NCCL_EP_OVERFLOW_DROP` and the backward
+  combine.
 - The `ncclEpSignal_t` is read at call time. The `signal` memory stays valid until the combine completes on `stream`.
 
 **`ncclEpSignal_t`** (shared with the dispatch signal)

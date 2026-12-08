@@ -748,9 +748,10 @@ inline ncclResult_t launch_combine_push(
     variant.programmatic = signaled;
     // A signaled push starts on SMs that a max-shared-memory GEMM just left, and would keep their minimum-L1 split.
     variant.prefer_max_l1 = signaled;
-    // Across LSA teams the blocks wait on rows pushed by other blocks: the whole grid must be resident.
+    // Across LSA teams the blocks wait on rows pushed by other blocks: the whole grid must be resident. The driver
+    // does not start a cooperative launch beside its primary, so a programmatic one is plain.
     variant.require_full_residency = num_lsa_teams > 1;
-    variant.cooperative = variant.require_full_residency;
+    variant.cooperative = variant.require_full_residency && !variant.programmatic;
 
     std::string error;
     void* const kernel_param = rdma_cfg ? static_cast<void*>(&launch_param) : static_cast<void*>(&param);

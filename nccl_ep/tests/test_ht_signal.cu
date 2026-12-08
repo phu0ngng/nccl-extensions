@@ -1248,20 +1248,107 @@ TEST_F(SignalTest, InvalidSignalRejected) {
     expect_signaled_matches(make_signal(flags, kPushTileElems), false, base, "combine after the rejections");
 }
 
-// Several LSA teams: a signaled dispatch or combine returns ncclInvalidUsage before any kernel. Runs only with
-// NCCL_LSA_TEAM_SIZE below the world size, which needs a GIN-capable network, and fails if that forms one team.
-TEST(SignalLsaTeamTest, MultipleLsaTeamsRejected) {
-    if (ncclTeamLsa(g_comm).nRanks == g_nranks) {
-        const char* team = getenv("NCCL_LSA_TEAM_SIZE");
-        const int requested = team != nullptr ? atoi(team) : 0;
-        ASSERT_FALSE(requested > 0 && requested < g_nranks)
-            << "NCCL_LSA_TEAM_SIZE=" << requested << " formed one LSA team of " << g_nranks << " ranks";
-        GTEST_SKIP() << "requires more than one LSA team";
+// Several LSA teams, top-k 4 over the experts of every team; the parameter adds forward scales and a programmatic
+// consumer. Runs only with NCCL_LSA_TEAM_SIZE below the world size, which needs a GIN-capable network, and fails if
+// that forms one team.
+class SignalTeamsTest : public SignalTest, public ::testing::WithParamInterface<bool> {
+protected:
+    static constexpr int kTeamsTokens = 256;
+
+    void SetUp() override {
+        if (ncclTeamLsa(g_comm).nRanks == g_nranks) {
+            const char* team = getenv("NCCL_LSA_TEAM_SIZE");
+            const int requested = team != nullptr ? atoi(team) : 0;
+            ASSERT_FALSE(requested > 0 && requested < g_nranks)
+                << "NCCL_LSA_TEAM_SIZE=" << requested << " formed one LSA team of " << g_nranks << " ranks";
+            GTEST_SKIP() << "requires more than one LSA team";
+        }
+        c_ = Case{"Teams", Sizing::Fixed, Route::Spread, kSigHidden, kTeamsTokens, 4, 16, 8, 0, 0, GetParam(), false};
+        SignalTest::SetUp();
     }
-    ncclEpGroupConfig_t gcfg = group_config(kHidden * sizeof(nv_bfloat16));
-    gcfg.ht_flow = NCCL_EP_HT_FLOW_PUSH_PULL;
-    expect_group_rejects(gcfg, NCCL_EP_LAYOUT_EXPERT_MAJOR, true, ncclInvalidUsage, "several LSA teams");
+};
+
+// The signaled forward writes the plain one's rows, weights and scales and flags every tile, and the consumer sees each
+// tile's final rows once flagged. The signaled forward combine equals the plain one bitwise, in one-tile chunks and in
+// one chunk, published before the push or during it with the last rank late, and does not split.
+TEST_P(SignalTeamsTest, MatchesPlain) {
+    const unsigned int rows = forward(handle_, ref_, nullptr);
+    rows_ = rows;
+    ncclEpDispatchOutputs_t seen = NCCL_EP_DISPATCH_OUTPUTS_INIT;
+    int32_t* late = mem_.alloc<int32_t>(1, 0);
+    std::function<cudaError_t()> consumer;
+    if (c_.scales) {
+        seen.tokens = mem_.buffer(ncclBfloat16, slots_, c_.hidden, 0);
+        seen.topk_weights = mem_.buffer(ncclFloat32, slots_, 0, 0);
+        seen.scales = mem_.buffer(ncclUint8, slots_, kScaleBytes, 0);
+        consumer = [&] {
+            return launch_programmatic(
+                consumeTilesKernel, dim3(64), static_cast<const int32_t*>(sig_.signal->data), tiles(rows, tile_),
+                tile_, static_cast<const int32_t*>(nullptr), kLocalExperts, static_cast<int>(rows),
+                static_cast<int32_t*>(nullptr), static_cast<const int4*>(out_.tokens->data),
+                static_cast<const float*>(out_.topk_weights->data), static_cast<const int4*>(out_.scales->data),
+                static_cast<int>(c_.hidden * sizeof(nv_bfloat16) / sizeof(int4)), static_cast<int4*>(seen.tokens->data),
+                static_cast<float*>(seen.topk_weights->data), static_cast<int4*>(seen.scales->data), late);
+        };
+    }
+    ASSERT_NO_FATAL_FAILURE(queue_forward(handle_, out_, &sig_, -1, consumer));
+    CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+    expect_flags(sig_, tiles(rows, tile_), "forward");
+    expect_same_rows(out_, ref_, rows, kLocalExperts, "forward rows");
+    if (c_.scales) {
+        EXPECT_EQ(to_host(late, 1)[0], 0) << "the consumer timed out on tile " << to_host(late, 1)[0] - 1;
+        expect_same_rows(seen, out_, rows, 0, "rows the consumer saw");
+    }
+    for (const int tile_cols : {kPushTileElems, kSigHidden}) {
+        const int chunks = nccl_ep::ceil_div(c_.hidden, tile_cols);
+        const ncclEpSignal_t sig = make_signal(chunks, tile_cols);
+        uint32_t before[4] = {};
+        NCCL_ASSERT(ncclEpGroup_test_getCombinePushDone(group_, before));
+        const std::vector<uint8_t> base = combine(nullptr, false);
+        for (bool done : {true, false}) {
+            producer_done_ = done;
+            late_chunk_ = done ? -1 : chunks - 1;
+            ASSERT_NO_FATAL_FAILURE(expect_signaled_matches(
+                sig, false, base,
+                "tile_cols " + std::to_string(tile_cols) + (done ? ", published before" : ", published during")));
+        }
+        producer_done_ = false;
+        late_chunk_ = -1;
+        uint32_t words[4] = {};
+        NCCL_ASSERT(ncclEpGroup_test_getCombinePushDone(group_, words));
+        EXPECT_EQ(words[1], words[0]) << "tile_cols " << tile_cols;
+        EXPECT_EQ(words[2], before[2]) << "split, tile_cols " << tile_cols;
+    }
 }
+
+// A signaled backward dispatch and combine return ncclInvalidUsage, even with a combine tile_cols below the push tile,
+// which a forward combine refuses with ncclInvalidArgument, before any kernel; the handle then still dispatches
+// signaled.
+TEST_P(SignalTeamsTest, UnsupportedRejected) {
+    rows_ = forward(handle_, ref_, nullptr);
+    ncclEpDispatchInputs_t in = NCCL_EP_DISPATCH_INPUTS_INIT;
+    in.tokens = in_.tokens;
+    ncclEpDispatchOutputs_t o = NCCL_EP_DISPATCH_OUTPUTS_INIT;
+    o.tokens = bwd_out_;
+    o.dispatch_signal = &sig_;
+    ncclEpDispatchConfig_t cfg = NCCL_EP_DISPATCH_CONFIG_INIT;
+    cfg.pass_direction = NCCL_EP_BWD_PASS;
+    EXPECT_EQ(ncclEpDispatch(handle_, &in, &o, nullptr, &cfg, g_stream), ncclInvalidUsage) << "backward dispatch";
+    std::vector<int32_t> published(c_.hidden);
+    std::iota(published.begin(), published.end(), 0);
+    CUDA_ASSERT(cudaMemcpy(ready_, published.data(), c_.hidden * sizeof(int32_t), cudaMemcpyHostToDevice));
+    const ncclEpSignal_t sig = make_signal(kSigHidden / kPushTileElems, kPushTileElems);
+    EXPECT_EQ(queue_combine(&sig, true, NCCL_EP_COMBINE_CONFIG_INIT, true), ncclInvalidUsage) << "backward combine";
+    const ncclEpSignal_t narrow = make_signal(2 * kSigHidden / kPushTileElems, kPushTileElems / 2);
+    EXPECT_EQ(queue_combine(&narrow, true, NCCL_EP_COMBINE_CONFIG_INIT, true), ncclInvalidUsage)
+        << "backward combine, narrow tile";
+    EXPECT_EQ(queue_combine(&narrow, false, NCCL_EP_COMBINE_CONFIG_INIT, true), ncclInvalidArgument) << "narrow tile";
+    CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+    EXPECT_EQ(forward(handle_, out_, &sig_), rows_);
+    expect_flags(sig_, tiles(rows_, tile_), "forward after the rejections");
+}
+
+INSTANTIATE_TEST_SUITE_P(Scales, SignalTeamsTest, ::testing::Bool());
 
 int main(int argc, char* argv[]) {
     if (!ep_bootstrap(argc, argv, "te_ep_ht_signal_uid")) {

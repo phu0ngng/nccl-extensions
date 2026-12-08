@@ -345,6 +345,13 @@ combine:  TMA store, tma_store_wait_complete, fence.proxy.async.global
           -> chunk signal (same QP)
           -> s waitSignal (combine_wait_rail_chunk), kernel end
           -> CombineEpilogue reads the returned rows
+
+signaled combine, from the wait on:
+          -> s waitSignal (combine_wait_rail_chunk), __threadfence_system
+          -> LSA tail barrier (combine_push_signaled_tail)
+          -> elected block red.release.sys push_done
+          -> reduce ld.relaxed.sys push_done + fence.acquire.sys
+          -> the reduce reads the returned rows before the push ends
 ```
 
 The GDAKI put releases at GPU scope before the NIC reads, so RED needs no
@@ -402,6 +409,7 @@ combine round N (combine_expected_gin_flag_val)
                        received round N-1, so the NIC has read RED), then
                        reduce into RED and put
   kernel end, then CombineEpilogue reads the returned rows of round N
+  (signaled: push_done, then the reduce reads them before the kernel end)
 ```
 
 - **Dispatch guard.** The send warps wait for the rail peers' guard before
@@ -410,15 +418,16 @@ combine round N (combine_expected_gin_flag_val)
 - **Combine guard.** Block 0's RDMA warp publishes the previous round's
   guard at the head of the next call (`combine_push_rdma_guard`), and every
   block waits for the peers' guards before it writes RED and puts. It cannot be
-  published at the tail, because `CombineEpilogue` reads the returned rows
-  after the kernel ends.
+  published at the tail, because `CombineEpilogue`, or with a combine signal
+  the reduce, reads the returned rows after the tail barrier.
 
 ### Residency and head/tail sync
 
 - Pull and reduce warps spin on flags and counters that other blocks and
   GPUs write, so both kernels launch cooperatively with the full grid
   resident. If the preferred blocks per SM do not fit, the dispatch retries
-  at one block per SM.
+  at one block per SM. A signaled push launches as a programmatic dependent
+  instead, under the same full-residency check.
 - Head and tail sync stay fused into the kernels.
 
 ## Buffers
@@ -475,6 +484,11 @@ Across teams, a violation returns `ncclInvalidUsage` or
   chunk need a larger chunk.
 - The combine push walks its rows in a fixed order: no dynamic row claim
   and no load ring across teams.
+- Dispatch and combine signals are forward only. A combine `tile_cols` is a
+  multiple of the push tile, and `NCCL_EP_HT_COMBINE_PUSH_LAST_CHUNK_SMS`
+  does not split the combine. A signaled push releases a row to its rail
+  peer's reducer after its last chunk, so the reduce and RDMA leg across
+  teams do not overlap the producer.
 
 Also: up to 36 remote ranks are tested (EP40); the spins have no timeout.
 
