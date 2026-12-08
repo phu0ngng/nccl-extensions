@@ -415,12 +415,15 @@ TEST(CombinePushLaunchShape, DirectStoreHasNoChunkBuffer) {
     const int chunk = ht_ep::combine_push_chunk_size(kHiddenInt4, 200);
     const int chunk_bytes = ht_ep::combine_push_buf_int4(kHiddenInt4, chunk) * 16;
     ASSERT_EQ(chunk_bytes, 4096);
-    EXPECT_TRUE(ht_ep::combine_push_direct_store(kAuto, kTeam - 1, kHiddenInt4, chunk));
-    EXPECT_FALSE(ht_ep::combine_push_direct_store(kAuto, kTeam - 1, kHiddenInt4, 0));  // single chunk
-    EXPECT_FALSE(ht_ep::combine_push_direct_store(kAuto, kTeam, kHiddenInt4, chunk));
-    EXPECT_FALSE(ht_ep::combine_push_direct_store(kTma, kTeam - 1, kHiddenInt4, chunk));
-    EXPECT_TRUE(ht_ep::combine_push_direct_store(kDirect, kTeam, kHiddenInt4, chunk));
-    EXPECT_FALSE(ht_ep::combine_push_direct_store(kDirect, kTeam, kHiddenInt4, 0));  // single chunk
+    EXPECT_TRUE(ht_ep::combine_push_direct_store(kAuto, kTeam - 1, kHiddenInt4, chunk, false));
+    EXPECT_FALSE(ht_ep::combine_push_direct_store(kAuto, kTeam - 1, kHiddenInt4, 0, false));  // single chunk
+    EXPECT_FALSE(ht_ep::combine_push_direct_store(kAuto, kTeam, kHiddenInt4, chunk, false));
+    EXPECT_FALSE(ht_ep::combine_push_direct_store(kTma, kTeam - 1, kHiddenInt4, chunk, false));
+    EXPECT_TRUE(ht_ep::combine_push_direct_store(kDirect, kTeam, kHiddenInt4, chunk, false));
+    EXPECT_FALSE(ht_ep::combine_push_direct_store(kDirect, kTeam, kHiddenInt4, 0, false));  // single chunk
+    EXPECT_TRUE(ht_ep::combine_push_direct_store(kAuto, kTeam - 1, kHiddenInt4, 0, true));  // signaled, single chunk
+    EXPECT_TRUE(ht_ep::combine_push_direct_store(kAuto, kTeam, kHiddenInt4, chunk, true));
+    EXPECT_FALSE(ht_ep::combine_push_direct_store(kTma, kTeam, kHiddenInt4, chunk, true));
 
     const int tight_cap = ht_ep::combine_push_meta_reserve_bytes(32) + chunk_bytes / 2;  // half a chunk
     struct Case {

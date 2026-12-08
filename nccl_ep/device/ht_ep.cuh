@@ -7156,14 +7156,20 @@ __host__ __device__ constexpr int combine_push_ring_depth(
     }
     return ring;
 }
-// Under AUTO (on the GPUs nccl_ep::ht_combine_push_store keeps it for), a multi-chunk row in an LSA team below this
-// size is stored int4 by int4 to the peer, which skips the smem buffer and its per-chunk TMA wait; from this size the
-// TMA store is kept.
+// Under AUTO (on the GPUs nccl_ep::ht_combine_push_store keeps it for), a signaled row, or a multi-chunk row in an LSA
+// team below this size, is stored int4 by int4 to the peer, which skips the smem buffer and its per-chunk TMA wait;
+// an unsignaled row keeps the TMA store from this size.
 constexpr int kCombinePushTmaStoreMinTeam = 8;
-// DIRECT stores a multi-chunk row directly at any team size and TMA never does; a single-chunk row keeps the TMA store.
+// TMA never stores directly and a signaled row always does; DIRECT stores a multi-chunk row directly at any team size.
 __host__ __device__ constexpr bool combine_push_direct_store(
-    ::nccl_ep::CombinePushStore store, int lsa_team_size, int hidden_int4, int chunk_size) {
-    if (store == ::nccl_ep::CombinePushStore::kTma || combine_push_num_chunks(hidden_int4, chunk_size) <= 1) {
+    ::nccl_ep::CombinePushStore store, int lsa_team_size, int hidden_int4, int chunk_size, bool signal) {
+    if (store == ::nccl_ep::CombinePushStore::kTma) {
+        return false;
+    }
+    if (signal) {
+        return true;
+    }
+    if (combine_push_num_chunks(hidden_int4, chunk_size) <= 1) {
         return false;
     }
     return store == ::nccl_ep::CombinePushStore::kDirect || lsa_team_size < kCombinePushTmaStoreMinTeam;
@@ -10715,7 +10721,7 @@ __device__ __forceinline__ void combine_push_signaled_tail(
 //                in place in the smem row buffer and pushes the packed [FP8 H | E8M0 H/32] row.
 //   kRing - chunked one-tile path only (combine_push_ring_depth): TMA-load source chunks into kRing
 //                smem stages ahead of the reduce instead of LDG gathers. 0 keeps the LDG gather.
-//   kDirectStore - the multi-chunk path stores the row int4 by int4 to the destination, without
+//   kDirectStore - the chunk path stores the row int4 by int4 to the destination, without
 //                the smem buffer (combine_push_direct_store).
 //   kSignal    - chunk-major push, chunk s once ready[s] == s, its rows claimed per chunk; a block that finds
 //                every chunk of the launch ready at entry walks its rows row-major instead. A programmatic
@@ -10819,7 +10825,7 @@ __device__ __forceinline__ void combine_push(
     static_assert(kRing == 0 || (!kMxfp8 && combine_push_ring_supported(HiddenInt4, kChunkSize)),
                   "load ring needs the multi-chunk one-tile path");
     static_assert(kRing == 0 || !kSignal, "the load ring serves the unsignaled push only");
-    static_assert(!kDirectStore || !kSingleChunk, "the direct store serves the multi-chunk path only");
+    static_assert(!kDirectStore || !kSingleChunk, "the direct store serves the chunk path only");
     static_assert(kRing == 0 || !kDirectStore, "the load ring serves the TMA store only");
     int4* const my_row = kDirectStore ? nullptr : s_rows + static_cast<size_t>(slot_in_block) * kBufInt4;
 
@@ -11149,10 +11155,11 @@ __device__ __forceinline__ void combine_push(
                         __syncwarp(group_mask);
                     } else {
                         // Copies in ascending order; each batch's loads are all issued before any is summed. A
-                        // multi-tile chunk spills at the wider batch under the 24-warp register cap; only the
-                        // direct store narrows it. A slot narrower than a warp batches 4 int4 per lane.
+                        // signaled or multi-tile chunk spills at the wider batch under the 24-warp register cap;
+                        // only the direct store narrows it. A slot narrower than a warp batches 4 int4 per lane.
                         constexpr int kCopyBatch =
-                            (kThreadsPerSlot < 32 || (kDirectStore && kChunkTiles > 1) ? 4 : 8) / kHiddenVec;
+                            (kThreadsPerSlot < 32 || (kDirectStore && (kSignal || kChunkTiles > 1)) ? 4 : 8) /
+                            kHiddenVec;
 #pragma unroll
                         for (int kb = 0; kb < MaxTopK; kb += kCopyBatch) {
                             if (kb > 0 && kb >= n) {

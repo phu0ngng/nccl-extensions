@@ -241,8 +241,8 @@ and the chunk count is `ceil(hidden / chunk_size)`. A one-tile chunk gives a
 2KB per-warp buffer, so the block keeps all `kCombinePushMaxSlots = 24` warps
 (`combine_push_slots_per_block`) at any hidden size. The chunk body has a
 compile-time copy bound and loads `8 / kHiddenVec` copies per batch
-(`4 / kHiddenVec` for a multi-tile chunk stored directly, see Store) before
-summing them, and the next claimed slot's routing metadata is loaded one
+(`4 / kHiddenVec` for a signaled or multi-tile chunk stored directly, see Store)
+before summing them, and the next claimed slot's routing metadata is loaded one
 iteration ahead and decoded with a multiply-high divide. The chunk size (`kChunkSize`) is
 a compile-time template parameter of `combine_push`, so each value is its own
 JIT binary, keyed by the `_c<int4>` suffix of the variant name. A whole-row
@@ -289,23 +289,23 @@ The ring is on for Rubin (SM107) only (`ht_combine_push_ring_enabled`); on
 GB300 it measured slower at EP 8. The ring unit tests force it on any GPU
 (`ncclEpGroup_test_forceCombinePushRing`).
 
-**Store.** On Blackwell (SM100, SM103) and Rubin (SM107), in an LSA team of
-fewer than 8 ranks (`kCombinePushTmaStoreMinTeam`), a row of more than one
-chunk skips the smem buffer: each lane stores its reduced
+**Store.** On Blackwell (SM100, SM103) and Rubin (SM107), every row of a signaled
+push, and in an LSA team of fewer than 8 ranks (`kCombinePushTmaStoreMinTeam`) a
+row of more than one chunk, skips the smem buffer: each lane stores its reduced
 int4s straight to `s_dst` (`combine_push_direct_store`, variant suffix
 `_direct`). The warp neither stages a chunk nor waits for its previous TMA store,
 and the block needs no dynamic smem, so it keeps all 24 warps at any chunk width.
-Larger teams, single-chunk rows and other GPUs keep the TMA store
-(`ht_combine_push_store`); the 8-rank cutoff and the GPU list are measured
-choices, not hardware bounds. A direct store does not use the load ring above, so under
-`AUTO` the ring runs only in teams of 8 or more ranks.
+An unsignaled push keeps the TMA store for its rows in larger teams and its
+single-chunk rows, and other GPUs keep it everywhere (`ht_combine_push_store`);
+the 8-rank cutoff and the GPU list are measured choices, not hardware bounds. A
+direct store does not use the load ring above, so under `AUTO` the ring runs only
+in teams of 8 or more ranks.
 
 `NCCL_EP_HT_COMBINE_PUSH_STORE`, read at group creation, overrides this choice:
 `AUTO` (unset) is the rule above, GPU list included, `TMA` keeps the TMA store (and the load ring
 where it applies) in every team, and `DIRECT` stores every multi-chunk row
-directly, in a team of any size and on any GPU. Flat, MXFP8 and single-chunk pushes keep the
-TMA store under every mode, without an error. A signaled push follows the same
-rule for its chunks.
+directly, in a team of any size and on any GPU. Flat, MXFP8 and unsignaled
+single-chunk pushes keep the TMA store under every mode, without an error.
 
 **Row claiming.** Rows with several valid EM copies cost more than single-copy
 rows, and peer NVLink links differ in speed, so static per-warp row ranges
