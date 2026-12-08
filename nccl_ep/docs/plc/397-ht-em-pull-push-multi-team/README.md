@@ -146,6 +146,11 @@ rank of team B (`r` included).
    copies the row over NVLink into its expert-major slot. The local permute
    is fused here: the row goes straight to its final slot.
 
+A signaled forward dispatch places rows differently in steps 3 and 4: each
+pulled row takes its expert's next row, so an expert's rows fill its tiles
+in pull order, which can change from call to call. The dispatch rewrites
+the handle's routing map to match, and the combine and backward follow it.
+
 ### Landing buffer and flags
 
 Each rank's landing buffer has one entry per remote slot. Rows are indexed

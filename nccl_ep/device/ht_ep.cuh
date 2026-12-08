@@ -9233,7 +9233,7 @@ __device__ __forceinline__ void dispatch_pull(
                 // MAP warps can write these rows during this kernel.
                 int32_t es = (k < top_k) ? slot_row[k] : -1;
                 // Signaled across LSA teams: a pulled row takes its expert's next row, so rows fill each expert's
-                // tiles in pull order, the own team's rows first.
+                // tiles in pull order.
                 if constexpr (kSignal && RdmaRoles::kForward && RdmaRoles::kRemoteRanks > 0) {
                     if (es >= 0) {
                         const int e = em_expert_of(expert_token_offsets, experts_per_rank, es);

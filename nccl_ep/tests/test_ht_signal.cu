@@ -1269,11 +1269,13 @@ protected:
 };
 
 // The signaled forward writes the plain one's rows, weights and scales and flags every tile, and the consumer sees each
-// tile's final rows once flagged. The signaled forward combine equals the plain one bitwise, in one-tile chunks and in
-// one chunk, published before the push or during it with the last rank late, and does not split.
+// tile's final rows once flagged. Its rows, through the routing map it rewrote, combine to the plain forward's result
+// bitwise. The signaled forward combine equals the plain one bitwise, in one-tile chunks and in one chunk, published
+// before the push or during it with the last rank late, and does not split.
 TEST_P(SignalTeamsTest, MatchesPlain) {
     const unsigned int rows = forward(handle_, ref_, nullptr);
     rows_ = rows;
+    const std::vector<uint8_t> plain = combine(nullptr, false);
     ncclEpDispatchOutputs_t seen = NCCL_EP_DISPATCH_OUTPUTS_INIT;
     int32_t* late = mem_.alloc<int32_t>(1, 0);
     std::function<cudaError_t()> consumer;
@@ -1299,6 +1301,10 @@ TEST_P(SignalTeamsTest, MatchesPlain) {
         EXPECT_EQ(to_host(late, 1)[0], 0) << "the consumer timed out on tile " << to_host(late, 1)[0] - 1;
         expect_same_rows(seen, out_, rows, 0, "rows the consumer saw");
     }
+    ncclEpTensor_t* const plain_rows = ref_.tokens;
+    ref_.tokens = out_.tokens;
+    expect_same_bytes(combine(nullptr, false), plain, c_.hidden * sizeof(nv_bfloat16), "combine of the forward rows");
+    ref_.tokens = plain_rows;
     for (const int tile_cols : {kPushTileElems, kSigHidden}) {
         const int chunks = nccl_ep::ceil_div(c_.hidden, tile_cols);
         const ncclEpSignal_t sig = make_signal(chunks, tile_cols);
