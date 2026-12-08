@@ -918,6 +918,7 @@ struct ncclEpGroup {
     int max_dynamic_smem;           // Opt-in dynamic shared-memory limit per block
     int last_ll_combine_warps_per_group; // Test/diagnostic record of the resolved LL launch shape
     nccl_ep::CombinePushLaunch last_combine_push_launch{}; // Test/diagnostic record of the HT push combine launch
+    bool last_combine_reduce_gated = false; // Test/diagnostic record: the last signaled reduce waited per plane
     bool force_combine_push_ring = false; // Test-only: see ncclEpGroup_test_forceCombinePushRing
     // Hardware opt-in dynamic shared memory cap per block (sharedMemPerBlockOptin), cached
     // once so the dispatch path can reject a pull kernel whose per-warp staging would exceed
@@ -1001,6 +1002,7 @@ struct ncclEpGroup {
         // Pull-push combine across LSA teams: offset of the [team, chunk] row arrival counters from the
         // combine token staging base (0 when unused).
         size_t combine_arrival_offset;
+        size_t combine_chunk_done_offset;
 
     // Sync flags (rank 0 allocates, others IPC-map)
         uint32_t* dispatch_lsa_S2G_flags;
@@ -1608,14 +1610,16 @@ init_ht_intranode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
     size_t pull_meta_aligned = group_pull_count_capable
         ? align_ipc(static_cast<size_t>(ep_group->nRanks) * pull_meta_stride) : 0;
     // Pull-push across LSA teams (never pull-count capable): this region holds the per-(rail pass, source
-    // team, chunk) combine row arrival counters instead.
+    // team, chunk) combine row arrival counters instead, then one landed word per rail pass.
     const bool combine_arrival = pull_push && ep_group->rdma_team_size > 1;
+    size_t combine_chunk_done_bytes = 0;
     if (combine_arrival) {
         EP_HOST_ASSERT(!group_pull_count_capable && "combine arrival counters reuse the pull-count region");
-        pull_meta_aligned = align_ipc(static_cast<size_t>(ep_group->rdma_team_size) *
-                                      (ep_group->ht_aligned_max_tokens / ep_group->ht_combine_tokens_per_chunk) *
-                                      nccl_ep::ht::combine_push_max_rail_passes(static_cast<int>(max_token_bytes)) *
-                                      sizeof(uint32_t));
+        const size_t max_rail_passes = nccl_ep::ht::combine_push_max_rail_passes(static_cast<int>(max_token_bytes));
+        combine_chunk_done_bytes = static_cast<size_t>(ep_group->rdma_team_size) *
+                                   (ep_group->ht_aligned_max_tokens / ep_group->ht_combine_tokens_per_chunk) *
+                                   max_rail_passes * sizeof(uint32_t);
+        pull_meta_aligned = align_ipc(combine_chunk_done_bytes + max_rail_passes * sizeof(uint32_t));
     }
 
     struct StagingSegment {
@@ -1703,6 +1707,8 @@ init_ht_intranode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
         group_pull_count_capable ? mega_base + ep_group->ht_buffers.ipc_pull_meta_offset : nullptr;
     ep_group->ht_buffers.combine_arrival_offset =
         combine_arrival ? ep_group->ht_buffers.ipc_pull_meta_offset - ep_group->ht_buffers.ipc_combine_token_offset : 0;
+    ep_group->ht_buffers.combine_chunk_done_offset =
+        combine_arrival ? ep_group->ht_buffers.combine_arrival_offset + combine_chunk_done_bytes : 0;
 
     // Host pointer arrays indexed by HT local rank within LSA team.
     size_t host_block_sz = sizeof(void*) * lsa_ranks + sizeof(float*) * lsa_ranks // dispatch prob
@@ -9159,6 +9165,9 @@ ncclResult_t ncclEpCombine(
                 push_rdma.guard_offset = group->gin_config.combine_guard_offset;
                 push_rdma.guard_enabled = !nccl_ep_env_flag_on(group->env.disable_guard);
                 push_rdma.arrival_offset = group->ht_buffers.combine_arrival_offset;
+                push_rdma.chunk_done_offset = group->ht_buffers.combine_chunk_done_offset;
+                push_rdma.max_rail_passes =
+                    nccl_ep::ht::combine_push_max_rail_passes(static_cast<int>(group->config.max_token_bytes));
                 push_rdma.num_lsa_teams = group->rdma_team_size;
                 push_rdma.lsa_team = group->rdma_rank;
                 push_rdma.tokens_per_chunk = group->ht_combine_tokens_per_chunk;
@@ -9178,6 +9187,10 @@ ncclResult_t ncclEpCombine(
                 remote_rows.tokens_per_rank = static_cast<int>(group->config.max_dispatch_tokens_per_rank);
                 remote_rows.g2s_tokens_per_rank = group->ht_aligned_max_tokens;
                 remote_rows.chunk_int4 = signal_args.chunk_int4;
+                remote_rows.chunk_done_offset = group->ht_buffers.combine_chunk_done_offset;
+                remote_rows.push_sms = static_cast<int>(ht_combine_num_sms(group, handle->layout, pass_direction));
+                remote_rows.push_store = group->combine_push_store;
+                remote_rows.chunk_gate_record = &group->last_combine_reduce_gated;
             }
             uint32_t* const push_done = signal_args.ready != nullptr ? group->ht_buffers.combine_push_done : nullptr;
             if (push_done != nullptr && group->ht_buffers.combine_push_done_stale) {
@@ -9938,6 +9951,26 @@ void ncclEpHandle_test_getSmBudgets(
 
 int ncclEpHandle_test_getCombineTokensPerChunk(ncclEpHandle_t handle) {
     return ht_combine_chunk(handle->group, handle->layout);
+}
+
+bool ncclEpGroup_test_getLastCombineReduceGated(ncclEpGroup_t group) {
+    return group != nullptr && group->last_combine_reduce_gated;
+}
+
+ncclResult_t ncclEpGroup_test_getCombineLandedWords(
+    ncclEpGroup_t group, uint32_t* words, int max_words, int* num_words) {
+    if (group->ht_buffers.combine_chunk_done_offset == 0) {
+        return ncclInvalidUsage;
+    }
+    *num_words = nccl_ep::ht::combine_push_max_rail_passes(static_cast<int>(group->config.max_token_bytes));
+    if (max_words < *num_words) {
+        return ncclInvalidArgument;
+    }
+    CUDACHECK_RET(cudaMemcpy(
+        words, reinterpret_cast<const uint8_t*>(group->ht_buffers.expert_input_token) +
+                   group->ht_buffers.combine_chunk_done_offset,
+        *num_words * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    return ncclSuccess;
 }
 
 ncclResult_t ncclEpGroup_test_getCombinePushDone(ncclEpGroup_t group, uint32_t words[4]) {

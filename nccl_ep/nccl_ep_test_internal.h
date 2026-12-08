@@ -108,3 +108,9 @@ void ncclEpHandle_test_getSmBudgets(
 int ncclEpHandle_test_getCombineTokensPerChunk(ncclEpHandle_t handle);
 // The signaled combine's done and call words (combine_push_done): the unsplit pair, then a split's head pair.
 ncclResult_t ncclEpGroup_test_getCombinePushDone(ncclEpGroup_t group, uint32_t words[4]);
+// Whether the last signaled combine's reduce waited per plane of returned rows (across LSA teams only).
+bool ncclEpGroup_test_getLastCombineReduceGated(ncclEpGroup_t group);
+// The landed words of the signaled combine across LSA teams (see combine_push_chunk_landed): copies them to words and
+// sets their count, which must fit max_words. ncclInvalidUsage without LSA teams.
+ncclResult_t ncclEpGroup_test_getCombineLandedWords(
+    ncclEpGroup_t group, uint32_t* words, int max_words, int* num_words);

@@ -2987,6 +2987,8 @@ ncclResult_t launch_combine_push(
         tokens_per_chunk = rdma->tokens_per_chunk;
         max_tokens_per_rank = rdma->max_tokens_per_rank;
         launch_param.rdma.arrival_offset = rdma->arrival_offset;
+        launch_param.rdma.chunk_done_offset = rdma->chunk_done_offset;
+        launch_param.rdma.max_rail_passes = rdma->max_rail_passes;
         launch_param.rdma.red_tokens = static_cast<uint8_t*>(rdma->red_tokens);
         launch_param.rdma.rdma_to_attn_map = rdma->rdma_to_attn_map;
         launch_param.rdma.rail_rank_mask = rdma->rail_rank_mask;
@@ -3083,10 +3085,15 @@ ncclResult_t launch_combine_reduce_stage(
         launch_param.g2s_tokens = remote->g2s_tokens;
         launch_param.g2s_plane_int4 =
             row_bytes / 16 / ::ht_ep::combine_push_rail_passes(row_bytes / 16, remote->chunk_int4);
+        launch_param.chunk_done_offset = remote->chunk_done_offset;
+        launch_param.max_blocks = sm_count - remote->push_sms;
     }
 
+    const bool push_direct_store = remote != nullptr &&
+        ::ht_ep::combine_push_direct_store(remote->push_store, lsa_team_size, row_bytes / 16, remote->chunk_int4, true);
     return ::nccl_ep::ht::jit::launch_combine_reduce_stage(
-        row_bytes, static_cast<int>(grid), launch_param, stream, combine_recipe, token_dtype, backward, flat);
+        row_bytes, static_cast<int>(grid), launch_param, stream, combine_recipe, token_dtype, backward, flat,
+        push_direct_store, remote != nullptr ? remote->chunk_gate_record : nullptr);
 }
 
 } // namespace ht

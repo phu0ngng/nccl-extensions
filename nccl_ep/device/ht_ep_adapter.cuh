@@ -607,6 +607,8 @@ struct CombinePushRdma {
     size_t guard_offset;
     bool guard_enabled;
     size_t arrival_offset;         // bytes from a staging base to its arrival counters
+    size_t chunk_done_offset;      // bytes from a staging base to its landed words
+    int max_rail_passes;           // landed words of a group: the most rail passes of any row
     int num_lsa_teams;
     int lsa_team;
     int tokens_per_chunk;
@@ -680,6 +682,10 @@ struct CombineRemoteRows {
     int tokens_per_rank;     // staging team stride
     int g2s_tokens_per_rank; // g2s_tokens per-team row stride
     int chunk_int4;          // the signaled push's chunk width in int4 (combine_push_rail_passes); 0 on a plain push
+    size_t chunk_done_offset; // bytes from the staging base to its per-chunk landed words (CombinePushRdma)
+    int push_sms;            // SMs the signaled push holds while the reduce runs
+    ::nccl_ep::CombinePushStore push_store; // the push's store mode (combine_push_direct_store)
+    bool* chunk_gate_record; // Tests: receives whether the reduce waited per plane; may be null
 };
 
 ncclResult_t launch_combine_reduce_stage(

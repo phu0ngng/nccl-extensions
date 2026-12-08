@@ -1271,9 +1271,11 @@ protected:
 
 // The signaled forward writes the plain one's rows, weights and scales and flags every tile, and the consumer sees each
 // tile's final rows once flagged. Its rows, through the routing map it rewrote, combine to the plain forward's result
-// bitwise. The signaled forward combine equals the plain one bitwise, in one-tile chunks, in three-tile chunks with a
-// partial last chunk and in one chunk, published before the push or during it with the last rank late, and does not
-// split. Chunks that split the row exactly store rows directly, and by TMA under the TMA store mode.
+// bitwise. The signaled forward combine equals the plain one bitwise, in one-tile chunks, in two-tile chunks, in
+// three-tile chunks with a partial last chunk and in one chunk, published before the push or during it with the last
+// rank or a middle one late, and does not split. Chunks that split the row exactly store rows directly and reduce per
+// plane, except by TMA under the TMA store mode, and every landed word keeps pace with push_done across the mixed
+// calls.
 TEST_P(SignalTeamsTest, MatchesPlain) {
     const unsigned int rows = forward(handle_, ref_, nullptr);
     rows_ = rows;
@@ -1311,33 +1313,58 @@ TEST_P(SignalTeamsTest, MatchesPlain) {
     const int tma = static_cast<int>(nccl_ep::CombinePushStore::kTma);
     struct Pass {
         int tile_cols;
-        bool tma_store;  // the TMA store mode; false: the group's
+        bool tma_store;          // the TMA store mode; false: the group's
+        const char* max_blocks;  // NCCL_EP_TEST_COMBINE_REDUCE_MAX_BLOCKS; null: unset
     };
-    for (const Pass& pass : {Pass{kPushTileElems, false}, Pass{3 * kPushTileElems, false}, Pass{kSigHidden, false},
-                             Pass{kPushTileElems, true}}) {
+    // One group runs them in this order: a one-chunk call, one with a partial last chunk and a TMA-stored one leave the
+    // landed words to the tail, the others count them per chunk, and the cap of four reduce blocks gives each warp a
+    // second token.
+    const Pass passes[] = {Pass{kSigHidden, false, nullptr},        Pass{2 * kPushTileElems, false, nullptr},
+                           Pass{3 * kPushTileElems, false, nullptr}, Pass{kPushTileElems, false, "4"},
+                           Pass{kPushTileElems, true, nullptr},     Pass{kPushTileElems, false, nullptr}};
+    for (const Pass& pass : passes) {
         const int tile_cols = pass.tile_cols;
         const int pass_store = pass.tma_store ? tma : group_store;
         NCCL_ASSERT(ncclEpGroup_test_setCombinePushStore(group_, pass_store));
+        ScopedEnvVar max_blocks("NCCL_EP_TEST_COMBINE_REDUCE_MAX_BLOCKS", pass.max_blocks);
         const std::string store = pass.tma_store ? ", TMA store" : "";
         const int chunks = nccl_ep::ceil_div(c_.hidden, tile_cols);
+        const bool counted = chunks > 1 && c_.hidden % tile_cols == 0 && pass_store != tma;
         const ncclEpSignal_t sig = make_signal(chunks, tile_cols);
         uint32_t before[4] = {};
         NCCL_ASSERT(ncclEpGroup_test_getCombinePushDone(group_, before));
         const std::vector<uint8_t> base = combine(nullptr, false);
-        for (bool done : {true, false}) {
-            producer_done_ = done;
-            late_chunk_ = done ? -1 : chunks - 1;
-            ASSERT_NO_FATAL_FAILURE(expect_signaled_matches(
-                sig, false, base,
-                "tile_cols " + std::to_string(tile_cols) + store +
-                    (done ? ", published before" : ", published during")));
+        struct Timing {
+            bool done;
+            int late;
+            const char* name;
+        };
+        std::vector<Timing> timings = {{true, -1, ", published before"}, {false, chunks - 1, ", published during"}};
+        if (chunks > 2) {
+            timings.push_back({false, 1, ", published during, middle chunk late"});
+        }
+        for (const Timing& timing : timings) {
+            producer_done_ = timing.done;
+            late_chunk_ = timing.late;
+            const std::string label = "tile_cols " + std::to_string(tile_cols) + store + timing.name;
+            ASSERT_NO_FATAL_FAILURE(expect_signaled_matches(sig, false, base, label));
+            // Every landed word stays in step with push_done, counted per chunk or by the tail.
+            uint32_t done_words[4] = {};
+            NCCL_ASSERT(ncclEpGroup_test_getCombinePushDone(group_, done_words));
+            uint32_t landed[16] = {};
+            int num_landed = 0;
+            NCCL_ASSERT(ncclEpGroup_test_getCombineLandedWords(group_, landed, 16, &num_landed));
+            ASSERT_GE(num_landed, chunks) << label;
+            for (int w = 0; w < num_landed; ++w) {
+                EXPECT_EQ(landed[w], done_words[0]) << "landed word " << w << ", " << label;
+            }
+            EXPECT_EQ(ncclEpGroup_test_getLastCombineReduceGated(group_), counted) << label;
         }
         producer_done_ = false;
         late_chunk_ = -1;
         bool direct = false;
         ncclEpGroup_test_getLastCombinePushLaunch(group_, nullptr, nullptr, nullptr, &direct);
-        EXPECT_EQ(direct, chunks > 1 && c_.hidden % tile_cols == 0 && pass_store != tma)
-            << "tile_cols " << tile_cols << store;
+        EXPECT_EQ(direct, counted) << "tile_cols " << tile_cols << store;
         uint32_t words[4] = {};
         NCCL_ASSERT(ncclEpGroup_test_getCombinePushDone(group_, words));
         EXPECT_EQ(words[1], words[0]) << "tile_cols " << tile_cols << store;

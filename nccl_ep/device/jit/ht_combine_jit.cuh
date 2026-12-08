@@ -781,7 +781,11 @@ inline ncclResult_t launch_combine_reduce_stage(
     ncclEpCombQuant_t recipe,
     ncclDataType_t token_dtype,
     bool backward,
-    bool flat) {
+    bool flat,
+    // Whether a signaled push stores its rows directly (combine_push_direct_store).
+    bool push_direct_store,
+    // Tests: receives whether the reduce waits per plane; may be null.
+    bool* chunk_gate_record) {
     static const int variant_identity = 0;
     assert((row_bytes % 16) == 0);
     const int hidden_int4 = row_bytes / 16;
@@ -803,13 +807,35 @@ inline ncclResult_t launch_combine_reduce_stage(
     // Expert-major overflow drop: reads the flag of its push's rows (combine_reduce_row_flag).
     const bool em_drop = param.push_call != nullptr;
     assert(em_drop == (param.retained_slots != nullptr && !flat));
+    // A signaled reduce across LSA teams whose rows return chunk-major from direct stores waits for each plane of
+    // them in turn (combine_push_chunk_landed) and sums as many tokens per warp as the SMs the push leaves it cover.
+    // Test only: NCCL_EP_TEST_COMBINE_REDUCE_MAX_BLOCKS replaces that SM count.
+    const bool chunk_gate =
+        multi_team && pdl && !column_range && launch_param.g2s_plane_int4 < hidden_int4 && push_direct_store;
+    if (chunk_gate_record != nullptr) {
+        *chunk_gate_record = chunk_gate;
+    }
+    if (chunk_gate) {
+        const int token_blocks = ::nccl_ep::ceil_div(param.num_combined_tokens, ::ht_ep::kCombineReduceSlotsPerBlock);
+        int max_blocks = launch_param.max_blocks;
+        const std::string max_blocks_env = ::nccl_ep::jit::env_value("NCCL_EP_TEST_COMBINE_REDUCE_MAX_BLOCKS");
+        if (!max_blocks_env.empty()) {
+            max_blocks = std::atoi(max_blocks_env.c_str());
+        }
+        int resident = token_blocks;
+        if (max_blocks > 0) {
+            resident = std::max(max_blocks, ::nccl_ep::ceil_div(token_blocks, ::ht_ep::kCombineReduceGateRounds));
+        }
+        num_blocks = std::max(1, std::min({num_blocks, token_blocks, resident}));
+    }
 
     const std::string variant_name = [&] {
         std::ostringstream name;
         name << "combine_reduce_h" << hidden_int4 << ::nccl_ep::jit::token_dtype_name_tag(token_dtype)
              << ::nccl_ep::jit::combine_recipe_name_tag(recipe)
              << (backward ? "_bwd" : "") << (param.retained_slots ? "_drop" : "")
-             << (column_range ? "_cols" : "") << (pdl ? "_pdl" : "") << (multi_team ? "_teams" : "");
+             << (column_range ? "_cols" : "") << (pdl ? "_pdl" : "") << (multi_team ? "_teams" : "")
+             << (chunk_gate ? "_gate" : "");
         if (flat) {
             name << "_flat_k" << param.num_topk << "_e" << param.experts_per_rank
                  << "_n" << param.lsa_team_size;
@@ -819,12 +845,21 @@ inline ncclResult_t launch_combine_reduce_stage(
     // With push_done the reduce starts before its push completes: every block counts the call and lets the next launch
     // in, the grid's last block (it takes no tokens, combine_reduce's kWaitBlocks) only waits for the push's grid so
     // the reduce completes after it, and the token blocks wait on the push's done word. A split's head reduce waits on
-    // the done word of the push of its columns, and its wait block on the push of the last chunk.
+    // the done word of the push of its columns, and its wait block on the push of the last chunk. A chunk-gated reduce
+    // waits on the landed word of its first plane, and later planes in combine_reduce.
     assert(!pdl || !flat);
     // Remote-row arguments of combine_reduce: the kernel parameter's across LSA teams, unused within one.
     const char* remote_args = multi_team ? "tp.my_team, tp.num_lsa_teams, tp.tokens_per_rank, tp.g2s_tokens_per_rank, "
                                            "reinterpret_cast<const uint8_t*>(tp.g2s_tokens), tp.g2s_plane_int4"
                                          : "0, 1, 0, 0, nullptr, 0";
+    std::string wait_source;
+    if (chunk_gate) {
+        wait_source = "  const uint32_t* const chunk_done = reinterpret_cast<const uint32_t*>(\n"
+                      "      reinterpret_cast<const uint8_t*>(p.staging) + tp.chunk_done_offset);\n"
+                      "  ::ht_ep::combine_reduce_wait_word(chunk_done, target, 0);\n";
+    } else if (pdl) {
+        wait_source = "  ::ht_ep::combine_reduce_wait_push(p, target);\n";
+    }
     const std::string source = [&] {
         std::ostringstream src;
         src << "#include \"device/ht_ep.cuh\"\n"
@@ -843,15 +878,15 @@ inline ncclResult_t launch_combine_reduce_stage(
                       "    ::nccl_ep::grid_dependency_wait();\n"
                       "    return;\n"
                       "  }\n"
-                      "  ::ht_ep::combine_reduce_wait_push(p, target);\n"
                     : "")
+            << wait_source
             << (em_drop ? "  const int32_t row_flag = ::ht_ep::combine_reduce_row_flag(p);\n" : "")
             << "  ::ht_ep::combine_reduce<" << hidden_int4 << ", " << token_dtype_literal << ", "
             << recipe_literal << ", " << backward_literal << ", "
             << ::nccl_ep::jit::bool_literal(param.retained_slots != nullptr)
             << ", " << ::nccl_ep::jit::bool_literal(flat)
             << ", " << (pdl ? 1 : 0) << ", " << ::nccl_ep::jit::bool_literal(column_range) << ", "
-            << ::nccl_ep::jit::bool_literal(multi_team) << ">(\n"
+            << ::nccl_ep::jit::bool_literal(multi_team) << ", " << ::nccl_ep::jit::bool_literal(chunk_gate) << ">(\n"
             << "      reinterpret_cast<uint8_t*>(p.attn_output),\n"
             << "      reinterpret_cast<const uint8_t*>(p.staging),\n"
             << "      p.topk_idx,\n"
@@ -864,7 +899,7 @@ inline ncclResult_t launch_combine_reduce_stage(
             << "      p.combined_topk_weights,\n"
             << "      p.top_k, p.retained_slots, p.col_begin_int4, p.col_end_int4, "
             << (em_drop ? "row_flag" : "0") << ",\n"
-            << "      " << remote_args << ");\n"
+            << "      " << remote_args << ", " << (chunk_gate ? "chunk_done, target" : "nullptr, 0u") << ");\n"
             << "}\n";
         return src.str();
     }();
@@ -881,6 +916,9 @@ inline ncclResult_t launch_combine_reduce_stage(
         (static_cast<std::uint64_t>(multi_team) << 58) |
         (static_cast<std::uint64_t>(recipe) << 56) |
         (static_cast<std::uint64_t>(token_dtype) << 48) | static_cast<std::uint64_t>(hidden_int4);
+    if (chunk_gate) {
+        variant.runtime_key = ::nccl_ep::jit::runtime_key_mix(variant.runtime_key, 1);
+    }
     // Keep EM dimensions runtime-configurable; specialize only flat rank decoding.
     if (flat) {
         variant.runtime_key |= std::uint64_t{1} << 61;

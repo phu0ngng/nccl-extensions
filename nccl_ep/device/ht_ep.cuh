@@ -7045,6 +7045,8 @@ constexpr int kCombineReduceSlotsPerBlock = 32;
 constexpr int kCombineReduceThreads = 32 * kCombineReduceSlotsPerBlock;
 constexpr int kCombineReduceUnroll = 2;
 constexpr int kCombineReduceRankGroup = 4;
+// Tokens a warp of a chunk-gated combine_reduce sums at once, so the SMs left beside the push cover every token.
+constexpr int kCombineReduceGateRounds = 2;
 // combine_push block-size upper bound for __launch_bounds__ (24 warps). The real block is sized
 // at launch to fit the per-warp smem row buffer (see combine_push_slots_per_block); the kernel
 // reads blockDim.x at runtime.
@@ -9902,6 +9904,8 @@ __device__ __forceinline__ unsigned rank_mask_to_lanes(const WordT* rank_mask, i
 // chunk once all of them have arrived (arrival counters) and RDMA-returns one row per token.
 struct combine_push_rdma_param_t {
     size_t arrival_offset;            // bytes from a staging base to its [team, chunk] arrival counters
+    size_t chunk_done_offset;         // bytes from a staging base to its landed words
+    int max_rail_passes;              // landed words of a group: the most rail passes of any row
     uint8_t* red_tokens;              // combine_gin_RED_tokens (put source)
     const bool* rdma_to_attn_map;     // [src team, token]: this team returns the token
     const void* rail_rank_mask;       // [src team, token]: ranks of this team hit by the rail source's token
@@ -9915,12 +9919,17 @@ struct combine_push_rdma_param_t {
     bool guard_enabled;
 };
 
+// What one push adds to its done word, and one reduce or overflow-drop push to its call word (combine_call_share). A
+// counting launch splits it over its blocks, so it is at least the largest grid.
+constexpr uint32_t kCombinePushDoneQuota = 1u << 16;
+
 // Reducer warps and one RDMA warp per block join the push warps of the combine across LSA teams.
 constexpr int kCombinePushRedWarps = 8;
 constexpr int kCombinePushRedBarrier = 1;    // named barrier of the reducer warps
 constexpr int kCombinePushRolesBarrier = 2;  // reducer + RDMA warps
 constexpr int kCombinePushTailBarrier = 3;   // push warps (several teams)
 constexpr int kCombinePushReadyBarrier = 4;  // push warps (several teams), after a signaled chunk's ready wait
+constexpr int kCombinePushChunkBarrier = 5;  // push warps (several teams), after a signaled push's rows
 // Reducer row sum: 4 x 16 B of each of 2 ranks per lane, so a warp keeps 8 loads in flight at the
 // register cap of the push block.
 constexpr int kCombinePushRedUnroll = 4;
@@ -10169,17 +10178,67 @@ __device__ __forceinline__ void combine_push_rdma_reduce_chunk(
     }
 }
 
+// Landed words of a signaled combine across LSA teams: word c of a rank's staging gains one kCombinePushDoneQuota per
+// call, so it stays in step with push_done. A chunk-major rail return with direct stores counts word c from every
+// teammate's blocks after their last chunk (combine_push_chunk_landed) and from the rank's reducers after their last
+// pass, once the rail peers return pass c (combine_push_rdma_pass_landed); the reduce waits on it per chunk
+// (combine_reduce_wait_word). The tail block adds the quota of the words not counted (combine_push_signaled_tail).
+// Share of the quota of contributor `index` of (kTeamSize + 1) * kNumBlocks: the (rank, block) pairs, then the blocks'
+// rail returns. The shares add up to the quota.
+template <class Cfg>
+__device__ __forceinline__ uint32_t combine_chunk_done_share(int index) {
+    constexpr uint64_t kContributors = static_cast<uint64_t>(Cfg::kTeamSize + 1) * Cfg::kNumBlocks;
+    const uint64_t i = static_cast<uint64_t>(index);
+    return static_cast<uint32_t>(kCombinePushDoneQuota * (i + 1) / kContributors -
+                                 kCombinePushDoneQuota * i / kContributors);
+}
+
+// Push warps, after the rows of every chunk: each thread releases its stores at system scope, then one thread per
+// (teammate, chunk) counts the block in that teammate's landed word of the chunk. Once per call: the reduce cannot use
+// a word before the reducers' last pass counts the rail returns in it (combine_push_rdma_reduce).
+template <class Cfg>
+__device__ __forceinline__ void combine_push_chunk_landed(
+    void* const* peer_staging_ptrs, const combine_push_rdma_param_t& p, int my_lsa_rank, int num_chunks,
+    int push_threads) {
+    nccl_ep::memory_fence_release_sys();
+    nccl_ep::named_barrier_sync(kCombinePushChunkBarrier, push_threads);
+    const uint32_t share = combine_chunk_done_share<Cfg>(my_lsa_rank * Cfg::kNumBlocks + static_cast<int>(blockIdx.x));
+    for (int i = static_cast<int>(threadIdx.x); i < Cfg::kTeamSize * num_chunks; i += push_threads) {
+        uint32_t* const words = reinterpret_cast<uint32_t*>(
+            static_cast<uint8_t*>(peer_staging_ptrs[i % Cfg::kTeamSize]) + p.chunk_done_offset);
+        nccl_ep::red_add_release_sys_global(words + i / Cfg::kTeamSize, share);
+    }
+}
+
+// One thread of a block, after its reducers finished every rail pass: waits for the rows the rail peers return to the
+// block's chunks in pass `pass`, then counts the block in the landed word of the pass.
+template <class Cfg>
+__device__ __forceinline__ void combine_push_rdma_pass_landed(
+    const combine_push_rdma_param_t& p, ncclDevComm_t* dcomm, uint8_t* staging, int tokens_per_rank, uint64_t expected,
+    int pass) {
+    const int cpr = nccl_ep::ceil_div(tokens_per_rank, Cfg::kTokensPerChunk);
+    for (int chunk = blockIdx.x; chunk < cpr; chunk += Cfg::kNumBlocks) {
+        combine_wait_rail_chunk<Cfg::kTeams, Cfg::kNumBlocks>(
+            *dcomm, chunk, p.lsa_team, p.signals_base + p.combine_signal_offset, expected + pass);
+    }
+    nccl_ep::memory_fence();
+    nccl_ep::red_add_release_sys_global(
+        reinterpret_cast<uint32_t*>(staging + p.chunk_done_offset) + pass,
+        combine_chunk_done_share<Cfg>(Cfg::kTeamSize * Cfg::kNumBlocks + static_cast<int>(blockIdx.x)));
+}
+
 // Reducer warps: per pass (kPasses column slices of the row, see combine_push_rail_passes), then per chunk of this
 // block (chunk order of combine_push_n2n_inter_warp), wait for the teammates' columns, reduce them into RED's plane
 // [tile][pass] and reset the counter; one pass also marks the chunk done.
-template <class Cfg, int HiddenInt4, ncclDataType_t kTokenDtype, int kPasses>
+template <class Cfg, int HiddenInt4, ncclDataType_t kTokenDtype, int kPasses, bool kCountLanded>
 __device__ __forceinline__ void combine_push_rdma_reduce(
-    const combine_push_rdma_param_t& p, const combine_push_rdma_smem_t& smem, uint8_t* staging, int tokens_per_rank,
-    int red_warp) {
+    const combine_push_rdma_param_t& p, const combine_push_rdma_smem_t& smem, ncclDevComm_t* dcomm, uint8_t* staging,
+    int tokens_per_rank, uint64_t expected, int red_warp) {
     constexpr int kTeams = Cfg::kTeams;
     constexpr int kTpc = Cfg::kTokensPerChunk;
     constexpr int kPlaneInt4 = HiddenInt4 / kPasses;
     static_assert(HiddenInt4 % kPasses == 0, "rail passes split the row exactly");
+    static_assert(!kCountLanded || kPasses > 1, "landed words count rail passes");
     const int staging_stride = comb_stage_stride_bytes(HiddenInt4 * 16, false);
     const int cpr = nccl_ep::ceil_div(tokens_per_rank, kTpc);
     const int rem_chunk_sz = tokens_per_rank % kTpc;
@@ -10215,6 +10274,14 @@ __device__ __forceinline__ void combine_push_rdma_reduce(
             }
         }
     }
+    // After the last pass, so no pass's puts wait for the rail peers to return the pass before it.
+    if constexpr (kCountLanded) {
+        if (red_warp == 0 && (threadIdx.x & 31) == 0) {
+            for (int pass = 0; pass < kPasses; pass++) {
+                combine_push_rdma_pass_landed<Cfg>(p, dcomm, staging, tokens_per_rank, expected, pass);
+            }
+        }
+    }
 }
 
 // RDMA warp of each block: block 0 releases the previous round to the rail peers, then every block
@@ -10236,7 +10303,7 @@ __device__ __forceinline__ void combine_push_rdma_guard(
 // Reducer and RDMA warps of one block (after the push warps): guard, reduce into RED, stream the RDMA
 // puts and signals (combine_push_n2n_inter_warp), then wait for the rows the rail peers return here, in kPasses
 // passes (combine_push_rail_passes).
-template <class Cfg, int HiddenInt4, ncclDataType_t kTokenDtype, int kPasses>
+template <class Cfg, int HiddenInt4, ncclDataType_t kTokenDtype, int kPasses, bool kCountLanded>
 __device__ __forceinline__ void combine_push_rdma_roles(
     const combine_push_rdma_param_t& p, uint64_t expected, ncclDevComm_t* dcomm, uint8_t* staging,
     int tokens_per_rank) {
@@ -10260,7 +10327,8 @@ __device__ __forceinline__ void combine_push_rdma_roles(
         if (p.guard_enabled) {
             warp_rdma_guard_wait_at(p.gin_base_ptr, p.mr_info.guard_offset, p.lsa_team, kTeams, expected);
         }
-        combine_push_rdma_reduce<Cfg, HiddenInt4, kTokenDtype, kPasses>(p, smem, staging, tokens_per_rank, role_warp);
+        combine_push_rdma_reduce<Cfg, HiddenInt4, kTokenDtype, kPasses, kCountLanded>(
+            p, smem, dcomm, staging, tokens_per_rank, expected, role_warp);
         return;
     }
     if (p.guard_enabled) {
@@ -10314,8 +10382,9 @@ __device__ __forceinline__ void combine_push_rdma_begin_round(const combine_push
 }
 
 // Several teams, after the push loop: drain this warp's pushes. The role warps reduce, put and wait for
-// the rows the rail peers return, in kPasses rail passes; the push warps close the round once their rows landed.
-template <class Cfg, int HiddenInt4, ncclDataType_t kTokenDtype, int kPasses>
+// the rows the rail peers return, in kPasses rail passes (counting each in its landed word with kCountLanded); the
+// push warps close the round once their rows landed.
+template <class Cfg, int HiddenInt4, ncclDataType_t kTokenDtype, int kPasses, bool kCountLanded>
 __device__ __forceinline__ void combine_push_after_push(
     const combine_push_rdma_param_t& p, bool is_role_warp, bool unfused_sync, ncclDevComm_t* dcomm,
     uint32_t* grid_barrier_counter, uint32_t* head_sync_flag, void* staging, int tokens_per_rank,
@@ -10327,7 +10396,7 @@ __device__ __forceinline__ void combine_push_after_push(
     }
     __syncwarp();
     if (is_role_warp) {
-        combine_push_rdma_roles<Cfg, HiddenInt4, kTokenDtype, kPasses>(
+        combine_push_rdma_roles<Cfg, HiddenInt4, kTokenDtype, kPasses, kCountLanded>(
             p, combine_push_rdma_round(), dcomm, static_cast<uint8_t*>(staging), tokens_per_rank);
     } else if (!unfused_sync) {
         combine_push_rdma_round_end<Cfg>(
@@ -10411,10 +10480,6 @@ struct combine_push_param_t {
     // Overflow drop, a push of a row's first chunk: its call word (combine_push_count_call); null otherwise.
     uint64_t* push_call;
 };
-
-// What one push adds to its done word, and one reduce or overflow-drop push to its call word (combine_call_share). A
-// counting launch splits it over its blocks, so it is at least the largest grid.
-constexpr uint32_t kCombinePushDoneQuota = 1u << 16;
 
 // Kernel parameter of the push combine across LSA teams.
 struct combine_push_teams_param_t {
@@ -10829,16 +10894,23 @@ struct combine_push_chunk_store_t {
 // Block-uniform end of a signaled push: the tail barrier, then completion after the kernel before it. The elected
 // block adds kCombinePushDoneQuota to push_done once the LSA barrier has passed, which the reduce waits on
 // (combine_reduce_wait_push), and only block 0 waits, which still orders the grid's completion after that kernel's.
+// It also adds the quota to the landed words [counted, num_words) that the call did not count per chunk.
 // Returns true in the elected block.
 __device__ __forceinline__ bool combine_push_signaled_tail(
     ncclDevComm_t* dcomm,
     uint32_t* grid_barrier_counter,
     uint32_t* head_sync_flag,
-    uint32_t* push_done) {
+    uint32_t* push_done,
+    uint32_t* landed_words,
+    int counted,
+    int num_words) {
     const bool last_block = lsa_grid_tail_barrier(dcomm, grid_barrier_counter, head_sync_flag);
     if (last_block) {
         if (threadIdx.x == 0) {
             nccl_ep::red_add_release_sys_global(push_done, kCombinePushDoneQuota);
+            for (int w = counted; w < num_words; w++) {
+                nccl_ep::red_add_release_sys_global(landed_words + w, kCombinePushDoneQuota);
+            }
         }
     }
     if (blockIdx.x == 0) {
@@ -11041,6 +11113,8 @@ __device__ __forceinline__ void combine_push(
     static_assert(!kChunkRange || RdmaCfg::kTeams == 1, "a split push runs within one LSA team");
     constexpr int kRailPasses = kSignal && RdmaCfg::kTeams > 1 ? combine_push_rail_passes(HiddenInt4, kChunkSize) : 1;
     static_assert(RdmaCfg::kTeams == 1 || !kDirectStore || kRailPasses > 1, "cross-team direct stores count per pass");
+    // Direct stores are counted after the last chunk in the landed words of their rail pass; others at the tail.
+    constexpr bool kCountLanded = kRailPasses > 1 && kDirectStore;
     [[maybe_unused]] const bool row_major = kSignal && kRailPasses == 1 && s_row_major;
 
     const tokens_fast_div_t tokens_div = make_tokens_fast_div(static_cast<uint32_t>(tokens_per_rank));
@@ -11451,14 +11525,25 @@ __device__ __forceinline__ void combine_push(
         }
     }
     release_pass();
+    if constexpr (kCountLanded) {
+        if (slot_in_block < kSlotsPerBlock) {
+            combine_push_chunk_landed<RdmaCfg>(
+                peer_staging_ptrs, rdma, my_lsa_rank, kRailPasses, kSlotsPerBlock * kThreadsPerSlot);
+        }
+    }
     if constexpr (RdmaCfg::kTeams > 1) {
-        combine_push_after_push<RdmaCfg, HiddenInt4, kTokenDtype, kRailPasses>(
+        combine_push_after_push<RdmaCfg, HiddenInt4, kTokenDtype, kRailPasses, kCountLanded>(
             rdma, slot_in_block >= kSlotsPerBlock, unfused_sync || kSignal, dcomm, grid_barrier_counter,
             head_sync_flag, peer_staging_ptrs[my_lsa_rank], tokens_per_rank, kSlotsPerBlock * kThreadsPerSlot, wlane);
         // Signaled, the whole block reaches the tail, so push_done also covers the rows returned here.
         if constexpr (kSignal) {
+            uint32_t* const landed = reinterpret_cast<uint32_t*>(
+                static_cast<uint8_t*>(peer_staging_ptrs[my_lsa_rank]) + rdma.chunk_done_offset);
             combine_push_rdma_round_end<RdmaCfg>(
-                rdma, combine_push_signaled_tail(dcomm, grid_barrier_counter, head_sync_flag, push_done), kRailPasses);
+                rdma,
+                combine_push_signaled_tail(dcomm, grid_barrier_counter, head_sync_flag, push_done, landed,
+                                           kCountLanded ? kRailPasses : 0, rdma.max_rail_passes),
+                kRailPasses);
         }
         return;
     }
@@ -11476,7 +11561,7 @@ __device__ __forceinline__ void combine_push(
     // ---- TAIL SYNC: all peer pushes globally visible before combine_reduce reads ----
     // Skipped when a separate tail-sync kernel runs it.
     if constexpr (kSignal) {
-        combine_push_signaled_tail(dcomm, grid_barrier_counter, head_sync_flag, push_done);
+        combine_push_signaled_tail(dcomm, grid_barrier_counter, head_sync_flag, push_done, nullptr, 0, 0);
     } else if (!unfused_sync) {
         lsa_grid_tail_barrier(dcomm, grid_barrier_counter, head_sync_flag);
     }
@@ -11607,27 +11692,38 @@ __device__ __forceinline__ int32_t combine_push_count_call(uint64_t* push_call) 
 
 // Overflow drop, expert-major: the flag of the last push's rows (combine_push_count_call). Read once the push is
 // acquired (combine_reduce_wait_push) or, unsignaled, has completed; the next push counts only after this reduce
-// completes, since a kernel stays between two signaled combines.
+// completes, since a kernel stays between two signaled combines. Pull-push across LSA teams rejects overflow drop, so
+// this reduce is never chunk-gated.
 __device__ __forceinline__ int32_t combine_reduce_row_flag(const combine_reduce_param_t& p) {
     return combine_row_flag((nccl_ep::ld_relaxed_gpu_global(p.push_call) - kCombinePushDoneQuota) /
                             kCombinePushDoneQuota);
 }
 
-// Block-collective: wait until this rank's push has passed the tail barrier of the call (combine_push_signaled_tail).
-// A push that never gets there (ranks that disagree on the combine) is reported, then traps.
-__device__ __forceinline__ void combine_reduce_wait_push(const combine_reduce_param_t& p, uint32_t target) {
+// Block-collective: wait until a done word of this rank's push reaches target; plane is the landed word's index, or -1
+// for push_done. A push that never gets there (ranks that disagree on the combine) is reported, then traps.
+__device__ __forceinline__ void combine_reduce_wait_word(const uint32_t* word, uint32_t target, int plane) {
     if (threadIdx.x == 0) {
         const long long start = clock64();
-        while (static_cast<int32_t>(nccl_ep::ld_relaxed_sys_global(p.push_done) - target) < 0) {
+        while (static_cast<int32_t>(nccl_ep::ld_relaxed_sys_global(word) - target) < 0) {
             if (clock64() - start > NUM_TIMEOUT_CYCLES) {
-                printf("ncclEpCombine: the push did not complete before the timeout; every rank must run the same "
-                       "combine\n");
+                if (plane < 0) {
+                    printf("ncclEpCombine: the push did not complete before the timeout; every rank must run the "
+                           "same combine\n");
+                } else {
+                    printf("ncclEpCombine: plane %d did not land before the timeout; every rank must run the same "
+                           "combine\n", plane);
+                }
                 __trap();
             }
         }
         nccl_ep::memory_fence_acquire_sys();
     }
     __syncthreads();
+}
+
+// Block-collective: wait until this rank's push has passed the tail barrier of the call (combine_push_signaled_tail).
+__device__ __forceinline__ void combine_reduce_wait_push(const combine_reduce_param_t& p, uint32_t target) {
+    combine_reduce_wait_word(p.push_done, target, -1);
 }
 
 // Kernel parameter of the combine reduce across LSA teams: topk_idx holds global expert ids; rows of other
@@ -11640,6 +11736,8 @@ struct combine_reduce_teams_param_t {
     int g2s_tokens_per_rank;          // g2s_tokens per-team row stride (chunk-aligned)
     const void* g2s_tokens;           // combine_gin_G2S_tokens: [remote team, token, hidden]
     int g2s_plane_int4;               // signaled: row width of a g2s_tokens plane (combine_push_rail_passes)
+    size_t chunk_done_offset;         // bytes from staging to its landed words
+    int max_blocks;                   // signaled, several planes: blocks that stay resident beside the push (0: all)
 };
 
 // One attn token per 128-thread sub-warp: sum the pushed team_size staging partials
@@ -11648,8 +11746,11 @@ struct combine_reduce_teams_param_t {
 // top-k experts lives on R -- unwritten slots are skipped (no staging zero-init needed).
 //   kWaitBlocks  - the grid's last blocks take no tokens (see launch_combine_reduce_stage).
 //   kColumnRange - reduce columns [col_begin_int4, col_end_int4) only; combined_topk_weights may be null.
+//   kChunkGate   - the caller waited for the first plane of returned rows only; each later plane is awaited before its
+//                  columns are summed (combine_push_chunk_landed), and a warp sums kCombineReduceGateRounds tokens
+//                  chunk by chunk.
 template <int HiddenInt4, ncclDataType_t kTokenDtype, ncclEpCombQuant_t kCombineRecipe, bool BACKWARD_COMBINE,
-          bool CheckRetained, bool Flat, int kWaitBlocks, bool kColumnRange, bool MultiTeam>
+          bool CheckRetained, bool Flat, int kWaitBlocks, bool kColumnRange, bool MultiTeam, bool kChunkGate>
 __device__ __forceinline__ void combine_reduce(
     uint8_t* __restrict__ attn_output,
     const uint8_t* __restrict__ staging,
@@ -11673,7 +11774,10 @@ __device__ __forceinline__ void combine_reduce(
     int tokens_per_rank,
     int g2s_tokens_per_rank,
     const uint8_t* __restrict__ g2s_tokens,
-    int g2s_plane_int4) {
+    int g2s_plane_int4,
+    // kChunkGate: the landed words of the returned-row planes, and the value they reach once a plane is complete.
+    const uint32_t* chunk_done,
+    uint32_t chunk_target) {
     constexpr int kRowBytes = HiddenInt4 * 16;
     constexpr bool kMxfp8 = (kCombineRecipe == NCCL_EP_COMB_QUANT_MXFP8);
     static_assert(!kMxfp8 || (kTokenDtype == ncclBfloat16 && !Flat),
@@ -11701,6 +11805,9 @@ __device__ __forceinline__ void combine_reduce(
     static_assert(!kPlanes || combine_push_ntiles(HiddenInt4) == 1 ||
                       combine_push_tile_int4(HiddenInt4) % kChunkInt4 == 0,
                   "a reduce chunk lies in one returned-row plane");
+    static_assert(!kChunkGate || (kPlanes && !Flat && !BACKWARD_COMBINE && !kColumnRange &&
+                                  combine_push_ntiles(HiddenInt4) > 1),
+                  "a chunk-gated reduce waits per returned-row plane");
     const int col_begin = kColumnRange ? col_begin_int4 : 0;
     const int col_end = kColumnRange ? col_end_int4 : HiddenInt4;
     const int num_chunks = kColumnRange ? nccl_ep::ceil_div(col_end - col_begin, kChunkInt4) : kNumChunks;
@@ -11712,21 +11819,25 @@ __device__ __forceinline__ void combine_reduce(
     // One expert per warp lane, so num_topk must fit the warp width.
     EP_DEVICE_ASSERT(num_topk <= MAX_NUM_TOPK);
 
-    for (int t_base = static_cast<int>(blockIdx.x) * kSlotsPerBlock; t_base < num_combined_tokens;
-         t_base += slot_stride) {
-        const int t = t_base + slot_in_block;
-        // t grows monotonically with t_base and there is no block-wide barrier below
-        // (only full-warp intrinsics, and a warp shares one slot), so bail out.
-        if (t >= num_combined_tokens) break;
+    const int wlane = static_cast<int>(threadIdx.x) & 31;
+    const int slot_thread = Flat ? tid % kThreadsPerSlot : wlane;
+    const size_t stage_stride = comb_stage_push_stride_bytes(kStageRowBytes, kMxfp8, BACKWARD_COMBINE);
 
+    // The routing of one token of this warp's slot.
+    struct token_t {
+        int t;
+        unsigned present_ranks;
+        int src_rank_of_lane;
+        size_t base_row;
+        int4* dst_int4;
+    };
+    const auto route_token = [&](int t) {
         // Distinct source ranks that pushed a partial for token t: rank R = expert / experts_per_rank
         // for each of the token's in-team top-k experts. Deduped via a warp match (combine_push already
         // merged a rank's multiple experts into one pushed row). Single LSA team, so ids are in-team
         // (base 0): the e_id < experts_per_lsa_team bound and the /experts_per_rank rank decode assume
         // one team; MultiTeam first splits a global id into team and in-team id. Out-of-range
         // / sentinel ids drop. Each warp lane holds one expert (num_topk <= MAX_NUM_TOPK).
-        const int wlane = static_cast<int>(threadIdx.x) & 31;
-        const int slot_thread = Flat ? tid % kThreadsPerSlot : wlane;
         const combine_reduce_expert_t expert = combine_reduce_expert<MultiTeam>(
             (wlane < num_topk) ? static_cast<int>(topk_idx[static_cast<size_t>(t) * num_topk + wlane]) : -1,
             num_lsa_teams, experts_per_lsa_team);
@@ -11768,94 +11879,150 @@ __device__ __forceinline__ void combine_reduce(
 
         int4* dst_int4 = reinterpret_cast<int4*>(attn_output + static_cast<size_t>(t) * kRowBytes);
         const size_t base_row = (static_cast<size_t>(MultiTeam ? my_team : 0) * tokens_per_rank + t) * lsa_team_size;
-        const size_t stage_stride = comb_stage_push_stride_bytes(kStageRowBytes, kMxfp8, BACKWARD_COMBINE);
+        return token_t{t, present_ranks, src_rank_of_lane, base_row, dst_int4};
+    };
 
-#pragma unroll 1
-        for (int c = 0; c < num_chunks; c++) {
-            int js[kUnroll];
-            bool valid_u[kUnroll];
+    // Sums chunk c of a token over its source ranks.
+    const auto reduce_chunk = [&](const token_t& token, int c) {
+        const int t = token.t;
+        const unsigned present_ranks = token.present_ranks;
+        const int src_rank_of_lane = token.src_rank_of_lane;
+        const size_t base_row = token.base_row;
+        int4* const dst_int4 = token.dst_int4;
+        int js[kUnroll];
+        bool valid_u[kUnroll];
 #pragma unroll
-            for (int u = 0; u < kUnroll; u++) {
-                js[u] = col_begin + (c * kUnroll + u) * kThreadsPerSlot + slot_thread;
-                valid_u[u] = (kExactChunks && !kColumnRange) || (js[u] < col_end);
+        for (int u = 0; u < kUnroll; u++) {
+            js[u] = col_begin + (c * kUnroll + u) * kThreadsPerSlot + slot_thread;
+            valid_u[u] = (kExactChunks && !kColumnRange) || (js[u] < col_end);
+        }
+
+        float2 acc[kUnroll][kPairs];
+#pragma unroll
+        for (int u = 0; u < kUnroll; u++) {
+#pragma unroll
+            for (int p = 0; p < kPairs; p++) {
+                acc[u][p].x = 0.0f;
+                acc[u][p].y = 0.0f;
             }
+        }
 
-            float2 acc[kUnroll][kPairs];
+        unsigned bl = present_ranks;
+        while (bl != 0u) {
+            int4 buf[kRankGroup][kUnroll];
+            uint2 qbuf[kRankGroup][kUnroll];
+            float qscale[kRankGroup][kUnroll];
+            bool have[kRankGroup];
 #pragma unroll
-            for (int u = 0; u < kUnroll; u++) {
-#pragma unroll
-                for (int p = 0; p < kPairs; p++) {
-                    acc[u][p].x = 0.0f;
-                    acc[u][p].y = 0.0f;
-                }
-            }
-
-            unsigned bl = present_ranks;
-            while (bl != 0u) {
-                int4 buf[kRankGroup][kUnroll];
-                uint2 qbuf[kRankGroup][kUnroll];
-                float qscale[kRankGroup][kUnroll];
-                bool have[kRankGroup];
-#pragma unroll
-                for (int g = 0; g < kRankGroup; g++) {
-                    const int lead = __ffs(static_cast<int>(bl)) - 1;
-                    have[g] = lead >= 0;
-                    const int r = __shfl_sync(0xFFFFFFFFu, src_rank_of_lane, have[g] ? lead : 0);
-                    bl &= (bl - 1u);
-                    if (have[g]) {
-                        const uint8_t* row =
-                            MultiTeam ? combine_reduce_src_row<kRowBytes, kPlanes>(
-                                            staging, base_row, stage_stride, g2s_tokens, g2s_tokens_per_rank,
-                                            lsa_team_size, my_team, t, r, g2s_plane_int4,
-                                            col_begin + c * kChunkInt4)
-                                      : staging + (base_row + r) * stage_stride;
-#pragma unroll
-                        for (int u = 0; u < kUnroll; u++) {
-                            if (!valid_u[u]) {
-                                continue;
-                            }
-                            if constexpr (kMxfp8) {
-                                qbuf[g][u] = reinterpret_cast<const uint2*>(row)[js[u]];
-                                qscale[g][u] = nccl_ep::mxfp8::e8m0_to_scale(row[kHidden + (js[u] >> 2)]);
-                            } else if constexpr (kWaitBlocks > 0) {
-                                buf[g][u] = __ldcg(reinterpret_cast<const int4*>(row) + js[u]);
-                            } else {
-                                buf[g][u] = reinterpret_cast<const int4*>(row)[js[u]];
-                            }
-                        }
-                    }
-                }
-#pragma unroll
-                for (int g = 0; g < kRankGroup; g++) {
-                    if (!have[g]) continue;
+            for (int g = 0; g < kRankGroup; g++) {
+                const int lead = __ffs(static_cast<int>(bl)) - 1;
+                have[g] = lead >= 0;
+                const int r = __shfl_sync(0xFFFFFFFFu, src_rank_of_lane, have[g] ? lead : 0);
+                bl &= (bl - 1u);
+                if (have[g]) {
+                    const uint8_t* row =
+                        MultiTeam ? combine_reduce_src_row<kRowBytes, kPlanes>(
+                                        staging, base_row, stage_stride, g2s_tokens, g2s_tokens_per_rank,
+                                        lsa_team_size, my_team, t, r, g2s_plane_int4,
+                                        col_begin + c * kChunkInt4)
+                                  : staging + (base_row + r) * stage_stride;
 #pragma unroll
                     for (int u = 0; u < kUnroll; u++) {
-                        if (!valid_u[u]) continue;
-#pragma unroll
-                        for (int p = 0; p < kPairs; p++) {
-                            float2 f;
-                            if constexpr (kMxfp8) {
-                                f = nccl_ep::mxfp8::dequant_x2_scaled(
-                                    reinterpret_cast<const uint16_t*>(&qbuf[g][u])[p], qscale[g][u]);
-                            } else {
-                                f = nccl_ep::ld_token_pair<kTokenDtype>(&buf[g][u], p);
-                            }
-                            acc[u][p].x += f.x;
-                            acc[u][p].y += f.y;
+                        if (!valid_u[u]) {
+                            continue;
+                        }
+                        if constexpr (kMxfp8) {
+                            qbuf[g][u] = reinterpret_cast<const uint2*>(row)[js[u]];
+                            qscale[g][u] = nccl_ep::mxfp8::e8m0_to_scale(row[kHidden + (js[u] >> 2)]);
+                        } else if constexpr (kWaitBlocks > 0) {
+                            buf[g][u] = __ldcg(reinterpret_cast<const int4*>(row) + js[u]);
+                        } else {
+                            buf[g][u] = reinterpret_cast<const int4*>(row)[js[u]];
                         }
                     }
                 }
             }
+#pragma unroll
+            for (int g = 0; g < kRankGroup; g++) {
+                if (!have[g]) {
+                    continue;
+                }
+#pragma unroll
+                for (int u = 0; u < kUnroll; u++) {
+                    if (!valid_u[u]) {
+                        continue;
+                    }
+#pragma unroll
+                    for (int p = 0; p < kPairs; p++) {
+                        float2 f;
+                        if constexpr (kMxfp8) {
+                            f = nccl_ep::mxfp8::dequant_x2_scaled(
+                                reinterpret_cast<const uint16_t*>(&qbuf[g][u])[p], qscale[g][u]);
+                        } else {
+                            f = nccl_ep::ld_token_pair<kTokenDtype>(&buf[g][u], p);
+                        }
+                        acc[u][p].x += f.x;
+                        acc[u][p].y += f.y;
+                    }
+                }
+            }
+        }
 
 #pragma unroll
-            for (int u = 0; u < kUnroll; u++) {
-                if (!valid_u[u]) continue;
-                int4 out;
+        for (int u = 0; u < kUnroll; u++) {
+            if (!valid_u[u]) {
+                continue;
+            }
+            int4 out;
 #pragma unroll
-                for (int p = 0; p < kPairs; p++) {
-                    nccl_ep::st_token_pair<kTokenDtype>(&out, p, acc[u][p]);
+            for (int p = 0; p < kPairs; p++) {
+                nccl_ep::st_token_pair<kTokenDtype>(&out, p, acc[u][p]);
+            }
+            dst_int4[js[u]] = out;
+        }
+    };
+
+    if constexpr (!kChunkGate) {
+        for (int t_base = static_cast<int>(blockIdx.x) * kSlotsPerBlock; t_base < num_combined_tokens;
+             t_base += slot_stride) {
+            const int t = t_base + slot_in_block;
+            // t grows monotonically with t_base and there is no block-wide barrier below
+            // (only full-warp intrinsics, and a warp shares one slot), so bail out.
+            if (t >= num_combined_tokens) {
+                break;
+            }
+
+            const token_t token = route_token(t);
+#pragma unroll 1
+            for (int c = 0; c < num_chunks; c++) {
+                reduce_chunk(token, c);
+            }
+        }
+    } else {
+        // The block waits for each plane together, so every warp of it stays in the loop.
+        for (int t_base = static_cast<int>(blockIdx.x) * kSlotsPerBlock; t_base < num_combined_tokens;
+             t_base += kCombineReduceGateRounds * slot_stride) {
+            token_t tokens[kCombineReduceGateRounds]{};
+#pragma unroll
+            for (int r = 0; r < kCombineReduceGateRounds; r++) {
+                const int t = t_base + r * slot_stride + slot_in_block;
+                tokens[r].t = t;
+                if (t < num_combined_tokens) {
+                    tokens[r] = route_token(t);
                 }
-                dst_int4[js[u]] = out;
+            }
+#pragma unroll 1
+            for (int c = 0; c < num_chunks; c++) {
+                if (c > 0 && (c * kChunkInt4) % g2s_plane_int4 == 0) {
+                    combine_reduce_wait_word(chunk_done + c * kChunkInt4 / g2s_plane_int4, chunk_target,
+                                             c * kChunkInt4 / g2s_plane_int4);
+                }
+#pragma unroll
+                for (int r = 0; r < kCombineReduceGateRounds; r++) {
+                    if (tokens[r].t < num_combined_tokens) {
+                        reduce_chunk(tokens[r], c);
+                    }
+                }
             }
         }
     }

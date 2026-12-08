@@ -392,6 +392,31 @@ signaled combine, from the wait on:
           -> the reduce reads the returned rows before the push ends
 ```
 
+With several rail passes and direct stores the reduce does not wait for `push_done`. A
+rank's landed word `c` (after the arrival counters) gains one quota per call, as
+`push_done` does: once every teammate's blocks have pushed every chunk and, after the
+reducers' last pass, the rail peers' rows of chunk `c` are back, or, for a word the call
+did not count that way (a call with fewer passes, one-pass or TMA-stored rows), from the
+elected tail block:
+
+```text
+push warps, after the last chunk:
+                      fence.release.sys -> named barrier
+                      -> red.release.sys landed[c] at every teammate, every c
+reducer warp 0, after its last pass, for each pass c:
+                      waitSignal (combine_wait_rail_chunk), fence
+                      -> red.release.sys landed[c] at this rank
+reduce:               ld.relaxed.sys landed[c] + fence.acquire.sys
+                      -> sums the columns of chunk c
+```
+
+A warp sums up to two tokens chunk by chunk, so the reduce overlaps the push. Other
+calls keep the single wait on `push_done`. The reducer counts the returned rows only
+after its last pass: a wait between passes would hold each pass's puts until the rail
+peers return the pass before, so the NIC would drain at every pass. The push warps then
+count their rows once, after their last chunk: every word also needs the reducer's count,
+which, when the block has rail rows, waits for the teammates' last chunk.
+
 The GDAKI put releases at GPU scope before the NIC reads, so RED needs no
 device fence per token.
 
@@ -448,7 +473,8 @@ combine round N (combine_expected_gin_flag_val)
                        received round N-1, so the NIC has read RED), then
                        reduce into RED and put
   kernel end, then CombineEpilogue reads the returned rows of round N
-  (signaled: push_done, then the reduce reads them before the kernel end)
+  (signaled: push_done or, chunk-gated, each plane's landed word, then
+  the reduce reads them before the kernel end)
 ```
 
 - **Dispatch guard.** The send warps wait for the rail peers' guard before
@@ -458,7 +484,8 @@ combine round N (combine_expected_gin_flag_val)
   guard at the head of the next call (`combine_push_rdma_guard`), and every
   block waits for the peers' guards before it writes RED and puts. It cannot be
   published at the tail, because `CombineEpilogue`, or with a combine signal
-  the reduce, reads the returned rows after the tail barrier.
+  the reduce, reads the returned rows after the tail barrier, and a
+  chunk-gated reduce also before it.
 
 ### Residency and head/tail sync
 
@@ -466,7 +493,9 @@ combine round N (combine_expected_gin_flag_val)
   GPUs write, so both kernels launch cooperatively with the full grid
   resident. If the preferred blocks per SM do not fit, the dispatch retries
   at one block per SM. A signaled push launches as a programmatic dependent
-  instead, under the same full-residency check.
+  instead, under the same full-residency check. A chunk-gated reduce spins
+  on the landed words without a cooperative launch: the push that writes
+  them is resident, and the reduce runs on the SMs it leaves.
 - Head and tail sync stay fused into the kernels.
 
 ## Buffers
@@ -475,7 +504,7 @@ combine round N (combine_expected_gin_flag_val)
 | :-- | :-- |
 | Dispatch landing buffer | `[token rows \| top-k weight rows \| scale rows]` per remote team, indexed by source token, read by teammates over NVLink |
 | Dispatch landing flags | `[remote slot, chunk]`, set by the wait warp, polled by teammates |
-| Combine staging (`expert_input_token`) | Own-team and rail-peer partials; `[rail pass, team, chunk]` arrival counters at the end of the mega buffer (the single-team pull-count region), zeroed once by the init memset |
+| Combine staging (`expert_input_token`) | Own-team and rail-peer partials; `[rail pass, team, chunk]` arrival counters and one landed word per rail pass at the end of the mega buffer (the single-team pull-count region), zeroed once by the init memset |
 | Rail rank masks (`rail_rank_mask`, handle) | `[source team, token]` LSA ranks of this team hit by the rail source's token, in the smallest unsigned word that holds the team; written by the scan, read by the reducer |
 | Combine RED | One reduced row per token per team, the RDMA put source |
 | Combine G2S tokens | Rows returned by the rail peers, `[remote slot, rail pass, token]`, read by `CombineEpilogue` |
